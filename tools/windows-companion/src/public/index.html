@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Immich Windows Companion</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark">IC</div>
+          <div>
+            <div class="brand-title">Immich Companion</div>
+            <div class="brand-sub">Windows Media Manager</div>
+          </div>
+        </div>
+
+        <nav class="nav-list">
+          <button class="nav-item active" data-tab="overview">
+            <span>Overview</span>
+          </button>
+          <button class="nav-item" data-tab="exact-duplicates">
+            <span>Exact Duplicates</span>
+            <span class="badge" id="nav-badge-exact">0</span>
+          </button>
+          <button class="nav-item" data-tab="visual-duplicates">
+            <span>Visual Duplicates</span>
+            <span class="badge badge-muted" id="nav-badge-visual">ML</span>
+          </button>
+          <button class="nav-item" data-tab="backup">
+            <span>Backup Validation</span>
+            <span class="badge" id="nav-badge-backup">-</span>
+          </button>
+          <button class="nav-item" data-tab="quarantine">
+            <span>Soft-Deleted</span>
+            <span class="badge" id="nav-badge-quarantine">0</span>
+          </button>
+          <button class="nav-item" data-tab="settings">
+            <span>Settings</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="immich-pill" id="sidebar-immich-status">
+            <span class="dot dot-gray" id="sidebar-immich-dot"></span>
+            <span id="sidebar-immich-label">Checking Immich...</span>
+          </div>
+          <a class="open-immich-link" id="open-immich-link" href="http://localhost:2283" target="_blank" rel="noreferrer">
+            Open Immich UI ↗
+          </a>
+        </div>
+      </aside>
+
+      <main class="main-content">
+        <div id="scan-banner" class="scan-banner hidden">
+          <div class="scan-banner-info">
+            <strong id="scan-banner-title">Scanning folders...</strong>
+            <span id="scan-banner-detail"></span>
+          </div>
+          <button class="btn btn-danger btn-sm" id="btn-cancel-scan">Cancel Scan</button>
+        </div>
+
+        <div id="toast-container" class="toast-container"></div>
+
+        <section id="tab-overview" class="tab-panel active">
+          <header class="page-header">
+            <div>
+              <h1>Overview</h1>
+              <p class="muted">Native Windows content-hash indexing, safe soft-delete deduplication, and external backup verification alongside stock Immich.</p>
+            </div>
+            <div class="header-actions">
+              <button class="btn btn-secondary" id="btn-scan-source">Scan PC Folders</button>
+              <button class="btn btn-secondary" id="btn-scan-backup">Scan Backup Drive</button>
+              <button class="btn btn-primary" id="btn-scan-all">Scan All</button>
+            </div>
+          </header>
+
+          <div class="kpi-grid" id="overview-kpis"></div>
+
+          <div class="two-col">
+            <div class="card">
+              <div class="card-header">
+                <h2>Configured Folders</h2>
+                <button class="btn btn-ghost btn-sm" data-goto="settings">Edit Folders</button>
+              </div>
+              <div id="overview-folders"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2>Immich Server Integration</h2>
+                <button class="btn btn-secondary btn-sm" id="btn-immich-rescan">Trigger Library Scan</button>
+              </div>
+              <div id="overview-immich"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Recent Scan History</h2>
+            </div>
+            <div id="overview-scans"></div>
+          </div>
+        </section>
+
+        <section id="tab-exact-duplicates" class="tab-panel">
+          <header class="page-header">
+            <div>
+              <h1>Exact Byte Duplicates</h1>
+              <p class="muted">100% identical files (matching SHA-256) across your PC folders. Preferred folders are automatically selected to keep.</p>
+            </div>
+            <div class="header-actions">
+              <button class="btn btn-secondary" id="btn-refresh-exact">Refresh</button>
+              <button class="btn btn-danger" id="btn-soft-delete-all-suggested">Soft-Delete All Suggested Extras</button>
+            </div>
+          </header>
+
+          <div class="toolbar card">
+            <input type="text" id="exact-search" class="input" placeholder="Filter by filename, folder path, or SHA-256..." />
+            <select id="exact-media-type" class="input input-sm">
+              <option value="all">All Media</option>
+              <option value="image">Images Only</option>
+              <option value="video">Videos Only</option>
+            </select>
+            <label class="checkbox-label">
+              <input type="checkbox" id="exact-only-preferred" />
+              <span>Has copy in preferred folder</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="exact-only-cross" />
+              <span>Spans multiple folders</span>
+            </label>
+          </div>
+
+          <div id="exact-summary-bar" class="summary-strip"></div>
+          <div id="exact-groups-list" class="groups-stack"></div>
+        </section>
+
+        <section id="tab-visual-duplicates" class="tab-panel">
+          <header class="page-header">
+            <div>
+              <h1>Visual Duplicates (Immich ML)</h1>
+              <p class="muted">Near-duplicates and visually similar shots detected by Immich CLIP embeddings, mapped to your Windows files for safe soft-delete.</p>
+            </div>
+            <div class="header-actions">
+              <button class="btn btn-secondary" id="btn-refresh-visual">Reload from Immich</button>
+            </div>
+          </header>
+
+          <div id="visual-groups-list" class="groups-stack"></div>
+        </section>
+
+        <section id="tab-backup" class="tab-panel">
+          <header class="page-header">
+            <div>
+              <h1>External Backup Validation</h1>
+              <p class="muted">Verifies by SHA-256 content hash that every photo and video on your PC exists recursively on your external backup drive (extra backup-only files are expected).</p>
+            </div>
+            <div class="header-actions">
+              <button class="btn btn-secondary" id="btn-backup-rescan">Scan &amp; Validate</button>
+              <a class="btn btn-secondary" href="/api/backup/export?format=csv">Export Missing CSV</a>
+              <a class="btn btn-secondary" href="/api/backup/export?format=json">Export Full JSON</a>
+            </div>
+          </header>
+
+          <div id="backup-status-banner"></div>
+          <div class="kpi-grid" id="backup-kpis"></div>
+
+          <div class="subtabs">
+            <button class="subtab active" data-backup-view="missing">Missing from Backup</button>
+            <button class="subtab" data-backup-view="relocated">Backed Up (Different Path)</button>
+            <button class="subtab" data-backup-view="backup-only">Backup-Only Extras</button>
+          </div>
+
+          <div id="backup-view-missing" class="backup-view active">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>Files on PC Missing from External Backup</h2>
+                  <p class="muted">Select files below to safely copy them to your external backup drive with SHA-256 verification.</p>
+                </div>
+                <div class="inline-controls">
+                  <input type="text" id="backup-target-subfolder" class="input input-sm" value="SyncedFromPC" placeholder="Subfolder on backup drive" />
+                  <button class="btn btn-primary" id="btn-copy-missing">Copy Selected to Backup</button>
+                </div>
+              </div>
+              <div id="backup-missing-list"></div>
+            </div>
+          </div>
+
+          <div id="backup-view-relocated" class="backup-view">
+            <div class="card">
+              <div class="card-header">
+                <h2>Backed Up Under a Different Folder or Filename</h2>
+              </div>
+              <div id="backup-relocated-list"></div>
+            </div>
+          </div>
+
+          <div id="backup-view-backup-only" class="backup-view">
+            <div class="card">
+              <div class="card-header">
+                <h2>Extra Files on Backup Drive (Not Currently on PC)</h2>
+              </div>
+              <div id="backup-only-summary"></div>
+            </div>
+          </div>
+        </section>
+
+        <section id="tab-quarantine" class="tab-panel">
+          <header class="page-header">
+            <div>
+              <h1>Soft-Deleted Quarantine</h1>
+              <p class="muted">Moved out of your PC folders with original directory paths preserved. Restore any file or entire batch in one click, or permanently purge when ready.</p>
+            </div>
+            <div class="header-actions">
+              <label class="checkbox-label">
+                <input type="checkbox" id="quarantine-show-history" />
+                <span>Show restored/purged history</span>
+              </label>
+              <button class="btn btn-secondary" id="btn-refresh-quarantine">Refresh</button>
+              <button class="btn btn-danger" id="btn-purge-all">Permanently Purge Active</button>
+            </div>
+          </header>
+
+          <div id="quarantine-list"></div>
+        </section>
+
+        <section id="tab-settings" class="tab-panel">
+          <header class="page-header">
+            <div>
+              <h1>Settings</h1>
+              <p class="muted">Configure your Windows PC folders, preferred keep folders, external backup drive, soft-delete behavior, and Immich connection.</p>
+            </div>
+            <div class="header-actions">
+              <button class="btn btn-primary" id="btn-save-settings">Save Settings</button>
+            </div>
+          </header>
+
+          <form id="settings-form" class="settings-grid">
+            <div class="card">
+              <h2>PC Media Folders (Scanned Recursively)</h2>
+              <p class="muted">One folder per line, e.g. <code>C:\Users\You\Pictures</code> and any other folders with scattered photos.</p>
+              <textarea id="cfg-source-folders" class="textarea" rows="5" placeholder="C:\Users\You\Pictures&#10;C:\Users\You\Desktop\OldPhotos&#10;D:\CameraImports"></textarea>
+
+              <h3 class="mt-lg">Preferred Folders to Keep (Highest Priority First)</h3>
+              <p class="muted">When exact duplicates exist, copies inside these folders are automatically kept first.</p>
+              <textarea id="cfg-preferred-folders" class="textarea" rows="3" placeholder="C:\Users\You\Pictures"></textarea>
+
+              <h3 class="mt-lg">External Backup Drive Folders</h3>
+              <p class="muted">One backup root per line, e.g. <code>E:\PhotoBackup</code>. Safe if unplugged — cached index is preserved.</p>
+              <textarea id="cfg-backup-folders" class="textarea" rows="3" placeholder="E:\PhotoBackup"></textarea>
+            </div>
+
+            <div class="card">
+              <h2>Soft-Delete &amp; Quarantine</h2>
+              <label class="field-label" for="cfg-soft-delete-mode">Soft-Delete Mode</label>
+              <select id="cfg-soft-delete-mode" class="input">
+                <option value="quarantine">Quarantine Folder (Recommended — 1-click Restore inside this UI)</option>
+                <option value="recycle-bin">Windows Recycle Bin (Windows only)</option>
+              </select>
+
+              <label class="field-label mt-md" for="cfg-quarantine-dir">Quarantine Directory</label>
+              <input type="text" id="cfg-quarantine-dir" class="input" placeholder="C:\Users\You\AppData\Local\immich-windows-companion\quarantine" />
+
+              <label class="field-label mt-md" for="cfg-exclude-dirs">Extra Folder Names to Ignore (one per line)</label>
+              <textarea id="cfg-exclude-dirs" class="textarea" rows="3" placeholder="thumbnails&#10;cache"></textarea>
+            </div>
+
+            <div class="card span-2">
+              <h2>Stock Immich Integration (Optional)</h2>
+              <p class="muted">Connect to your local Docker Immich instance to trigger library scans after soft-delete and browse ML visual duplicates.</p>
+
+              <div class="two-col">
+                <div>
+                  <label class="field-label" for="cfg-immich-url">Immich Server URL</label>
+                  <input type="text" id="cfg-immich-url" class="input" placeholder="http://localhost:2283" />
+                </div>
+                <div>
+                  <label class="field-label" for="cfg-immich-key">Immich API Key</label>
+                  <input type="password" id="cfg-immich-key" class="input" placeholder="Paste API key from Immich Account Settings" />
+                </div>
+              </div>
+
+              <label class="checkbox-label mt-md">
+                <input type="checkbox" id="cfg-auto-scan-immich" />
+                <span>Automatically trigger Immich external library rescan after soft-deleting files</span>
+              </label>
+
+              <h3 class="mt-lg">Container-to-Windows Path Mappings</h3>
+              <p class="muted">Required only to soft-delete ML Visual Duplicates directly on Windows. Format: <code>/mnt/media/my-pictures => C:\Users\You\Pictures</code> (one per line).</p>
+              <textarea id="cfg-path-mappings" class="textarea" rows="4" placeholder="/mnt/media/my-pictures => C:\Users\You\Pictures&#10;/mnt/media/other => D:\OldPhotos"></textarea>
+            </div>
+          </form>
+        </section>
+      </main>
+    </div>
+
+    <div id="lightbox" class="lightbox hidden">
+      <div class="lightbox-backdrop"></div>
+      <div class="lightbox-dialog">
+        <div class="lightbox-header">
+          <span id="lightbox-title" class="mono"></span>
+          <button class="btn btn-ghost btn-sm" id="lightbox-close">Close ✕</button>
+        </div>
+        <div id="lightbox-body" class="lightbox-body"></div>
+      </div>
+    </div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
