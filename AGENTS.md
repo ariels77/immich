@@ -5,7 +5,7 @@ Immich monorepo: `server/` (NestJS API + job workers), `web/` (SvelteKit SPA), `
 ## Rules
 
 - No PRs of LLM-generated code; the human contributor must understand and be able to explain every change (see `CONTRIBUTING.md`).
-- Do not generate PR titles, descriptions, issue text, review comments or discussion answers. Translating human-written text is fine.
+- On the personal fork `ariels77/immich`, generating PR titles and descriptions is allowed, but pushing and opening PRs always require explicit user approval. For upstream `immich-app/immich`, do not generate PR titles, descriptions, issue text, review comments or discussion answers (translating human-written text is fine).
 - Never work on issues labelled `good first issue`; those PRs are closed automatically.
 - Run every build, lint, test and codegen task through mise: `mise //<dir>:<task>`, root tasks as `mise //:<task>`. `mise tasks ls --all` lists them.
 - Never hand-edit generated files: `open-api/immich-openapi-specs.json`, `packages/sdk/src/fetch-client.ts`, `mobile/generated/openapi/`, `server/src/queries/*.sql`, and Dart codegen (`*.g.dart`, `*.drift.dart`, `*.freezed.dart`, `router.gr.dart`, `lib/generated/`, `lib/platform/*.g.dart`).
