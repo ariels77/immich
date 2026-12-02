@@ -3,12 +3,22 @@ import { readFile, realpath, stat } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { AuditLogger } from './audit.mjs';
 import { copyMissingToBackup, validateBackup } from './backup.mjs';
-import { ConfigStore, getDefaultDataDir, getDefaultPicturesDir, isPathInside } from './config.mjs';
+import {
+  ConfigStore,
+  createDefaultConfig,
+  getDefaultDataDir,
+  getDefaultPicturesDir,
+  isPathInside,
+  redactConfig,
+  validateConfigInput,
+} from './config.mjs';
 import { CompanionDatabase } from './database.mjs';
 import { buildExactDuplicateReport } from './duplicates.mjs';
+import { assertDestinationInsideRoot, resolveRealRoots } from './fs-utils.mjs';
 import { ImmichClient } from './immich-client.mjs';
-import { classifyMediaType, getExtension, getMimeType } from './media.mjs';
+import { classifyMediaType, getExtension, getMimeType, isBrowserPreviewable } from './media.mjs';
 import { checkRootAvailability, hashFileSha256, scanScope } from './scanner.mjs';
 import { purgeSoftDeleteEntry, restoreSoftDeleteEntry, softDeleteFiles } from './soft-delete.mjs';
 
@@ -23,19 +33,28 @@ const STATIC_MIME = {
   '.json': 'application/json; charset=utf-8',
 };
 
-const LOCALHOST_HOST_PATTERN = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
+const LOCALHOST_HOST_PATTERN = /^(127\.0\.0\.1|localhost|\[::1\])(?::(\d+))?$/i;
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'DELETE', 'PATCH']);
+const BASE_SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+};
+const HTML_CSP =
+  "default-src 'self'; img-src 'self' data:; media-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 class HttpError extends Error {
-  constructor(statusCode, message) {
+  constructor(statusCode, message, extra = null) {
     super(message);
     this.statusCode = statusCode;
+    this.extra = extra;
   }
 }
 
 function sendJson(res, statusCode, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
+    ...BASE_SECURITY_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
     'Cache-Control': 'no-store',
@@ -43,29 +62,52 @@ function sendJson(res, statusCode, payload) {
   res.end(body);
 }
 
-function sendError(res, statusCode, message) {
-  sendJson(res, statusCode, { error: message });
+function sendError(res, statusCode, message, extra = null) {
+  sendJson(res, statusCode, extra ? { error: message, ...extra } : { error: message });
 }
 
-function assertLocalhostRequest(req) {
+function assertLocalhostRequest(req, boundPort = null) {
   const hostHeader = req.headers.host;
-  if (hostHeader && !LOCALHOST_HOST_PATTERN.test(hostHeader)) {
+  if (!hostHeader) {
+    throw new HttpError(403, 'Missing Host header');
+  }
+  const hostMatch = LOCALHOST_HOST_PATTERN.exec(hostHeader.trim());
+  if (!hostMatch) {
     throw new HttpError(403, 'Forbidden host');
+  }
+  if (boundPort) {
+    const reqPort = hostMatch[2] || '80';
+    if (reqPort !== String(boundPort)) {
+      throw new HttpError(403, 'Forbidden host port');
+    }
   }
 
   const method = req.method || 'GET';
   if (MUTATING_METHODS.has(method)) {
+    const secFetchSite = req.headers['sec-fetch-site'];
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      throw new HttpError(403, 'Cross-site mutating requests are not allowed');
+    }
+
     const originHeader = req.headers.origin;
-    if (originHeader) {
+    if (originHeader !== undefined) {
       let parsedOrigin;
       try {
         parsedOrigin = new URL(originHeader);
       } catch {
         throw new HttpError(403, 'Forbidden origin');
       }
-      if (!LOCALHOST_HOST_PATTERN.test(parsedOrigin.host)) {
+      if (
+        (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') ||
+        parsedOrigin.host.toLowerCase() !== hostHeader.trim().toLowerCase()
+      ) {
         throw new HttpError(403, 'Cross-origin mutating requests are not allowed');
       }
+    }
+
+    const contentType = req.headers['content-type'];
+    if (contentType && !contentType.toLowerCase().split(';')[0].trim().startsWith('application/json')) {
+      throw new HttpError(403, 'Mutating requests must use application/json');
     }
   }
 }
@@ -76,6 +118,17 @@ function decodeUriSegment(segment) {
   } catch {
     throw new HttpError(400, 'Malformed URI parameter');
   }
+}
+
+function parseClampedInt(raw, fallback, min, max) {
+  if (raw === null || raw === undefined || raw === '') {
+    return fallback;
+  }
+  const parsed = Number.parseInt(String(raw), 10);
+  if (!Number.isFinite(parsed)) {
+    return fallback;
+  }
+  return Math.max(min, Math.min(parsed, max));
 }
 
 async function readJsonBody(req, maxBytes = 5 * 1024 * 1024) {
@@ -95,11 +148,16 @@ async function readJsonBody(req, maxBytes = 5 * 1024 * 1024) {
   if (!text) {
     return {};
   }
+  let parsed;
   try {
-    return JSON.parse(text);
+    parsed = JSON.parse(text);
   } catch {
     throw new HttpError(400, 'Invalid JSON request body');
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new HttpError(400, 'JSON request body must be an object');
+  }
+  return parsed;
 }
 
 async function isRealPreviewPathAllowed(filePath, config) {
@@ -116,15 +174,7 @@ async function isRealPreviewPathAllowed(filePath, config) {
     return { allowed: true, realPath: null };
   }
 
-  const realRoots = [];
-  for (const root of allowedRoots) {
-    try {
-      realRoots.push(await realpath(root));
-    } catch {
-      realRoots.push(path.resolve(root));
-    }
-  }
-
+  const realRoots = await resolveRealRoots(allowedRoots);
   const allowed = realRoots.some((root) => isPathInside(realTarget, root));
   return { allowed, realPath: allowed ? realTarget : null };
 }
@@ -145,7 +195,32 @@ function pipeFileStream(stream, res) {
   stream.pipe(res);
 }
 
-async function servePreviewFile(req, res, filePath, config) {
+function parseByteRange(rangeHeader, fileSize) {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+  if (!match) {
+    return null;
+  }
+  const [, rawStart, rawEnd] = match;
+  if (!rawStart && !rawEnd) {
+    return null;
+  }
+  if (!rawStart && rawEnd) {
+    const suffixLength = Number.parseInt(rawEnd, 10);
+    if (!Number.isFinite(suffixLength) || suffixLength <= 0 || fileSize === 0) {
+      return null;
+    }
+    const start = Math.max(0, fileSize - suffixLength);
+    return { start, end: fileSize - 1 };
+  }
+  const start = Number.parseInt(rawStart, 10);
+  const end = rawEnd ? Math.min(Number.parseInt(rawEnd, 10), fileSize - 1) : fileSize - 1;
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= fileSize) {
+    return null;
+  }
+  return { start, end };
+}
+
+async function servePreviewFile(req, res, filePath, config, isHead = false) {
   const resolved = path.resolve(filePath);
   if (!classifyMediaType(resolved)) {
     sendError(res, 403, 'Preview is restricted to supported media files');
@@ -177,43 +252,61 @@ async function servePreviewFile(req, res, filePath, config) {
   const mimeType = getMimeType(realPath);
   const fileSize = info.size;
   const rangeHeader = req.headers.range;
+  const mediaHeaders = {
+    ...BASE_SECURITY_HEADERS,
+    'Content-Security-Policy': "default-src 'none'; sandbox",
+  };
 
   if (rangeHeader) {
-    const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
-    if (!match) {
-      res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
+    const parsedRange = parseByteRange(rangeHeader, fileSize);
+    if (!parsedRange) {
+      res.writeHead(416, {
+        ...mediaHeaders,
+        'Content-Range': `bytes */${fileSize}`,
+      });
       res.end();
       return;
     }
-    const start = match[1] ? Number.parseInt(match[1], 10) : 0;
-    const end = match[2] ? Math.min(Number.parseInt(match[2], 10), fileSize - 1) : fileSize - 1;
-    if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= fileSize) {
-      res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
-      res.end();
-      return;
-    }
+    const { start, end } = parsedRange;
     res.writeHead(206, {
+      ...mediaHeaders,
       'Content-Type': mimeType,
       'Content-Range': `bytes ${start}-${end}/${fileSize}`,
       'Accept-Ranges': 'bytes',
       'Content-Length': end - start + 1,
       'Cache-Control': 'private, max-age=60',
     });
+    if (isHead) {
+      res.end();
+      return;
+    }
     pipeFileStream(createReadStream(realPath, { start, end }), res);
     return;
   }
 
   res.writeHead(200, {
+    ...mediaHeaders,
     'Content-Type': mimeType,
     'Content-Length': fileSize,
     'Accept-Ranges': 'bytes',
     'Cache-Control': 'private, max-age=60',
   });
+  if (isHead) {
+    res.end();
+    return;
+  }
   pipeFileStream(createReadStream(realPath), res);
 }
 
 async function serveStaticAsset(res, pathname) {
-  const relative = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(pathname);
+  } catch {
+    sendError(res, 400, 'Malformed URI path');
+    return;
+  }
+  const relative = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
   const candidate = path.resolve(PUBLIC_DIR, relative);
   if (!isPathInside(candidate, PUBLIC_DIR)) {
     sendError(res, 403, 'Forbidden');
@@ -222,11 +315,16 @@ async function serveStaticAsset(res, pathname) {
   try {
     const data = await readFile(candidate);
     const ext = path.extname(candidate).toLowerCase();
-    res.writeHead(200, {
+    const headers = {
+      ...BASE_SECURITY_HEADERS,
       'Content-Type': STATIC_MIME[ext] || 'application/octet-stream',
       'Content-Length': data.length,
       'Cache-Control': 'no-cache',
-    });
+    };
+    if (ext === '.html') {
+      headers['Content-Security-Policy'] = HTML_CSP;
+    }
+    res.writeHead(200, headers);
     res.end(data);
   } catch {
     sendError(res, 404, 'Not found');
@@ -248,17 +346,24 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
   const resolvedDataDir = path.resolve(dataDir);
   const configStore = new ConfigStore(resolvedDataDir);
   const db = new CompanionDatabase(path.join(resolvedDataDir, 'companion.sqlite'));
+  const auditLogger = new AuditLogger({
+    db,
+    logFilePath: path.join(resolvedDataDir, 'audit.log.jsonl'),
+  });
 
+  let boundPort = null;
   let activeScan = null;
   let activeScanController = null;
+  let activeScanPromise = null;
 
-  async function runScanJob(scope) {
-    const config = await configStore.load();
-    const scopesToRun = scope === 'all' ? ['source', 'backup'] : [scope];
-    activeScanController = new AbortController();
-    const signal = activeScanController.signal;
+  let activeCopyJob = null;
+  let activeCopyController = null;
+  let activeCopyPromise = null;
+  let activeSourceMutations = 0;
 
-    const results = [];
+  function startScanJob(scope) {
+    const controller = new AbortController();
+    activeScanController = controller;
     activeScan = {
       running: true,
       requestedScope: scope,
@@ -268,45 +373,148 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
       error: null,
     };
 
-    try {
-      for (const currentScope of scopesToRun) {
-        if (signal.aborted) {
-          break;
+    const jobPromise = (async () => {
+      try {
+        const config = await configStore.load();
+        const scopesToRun = scope === 'all' ? ['source', 'backup'] : [scope];
+        const results = [];
+
+        for (const currentScope of scopesToRun) {
+          if (controller.signal.aborted) {
+            break;
+          }
+          const roots = currentScope === 'source' ? config.sourceFolders : config.backupFolders;
+          const result = await scanScope({
+            db,
+            scope: currentScope,
+            roots,
+            excludeDirNames: config.excludeDirNames,
+            quarantineDir: config.quarantineDir,
+            signal: controller.signal,
+            onProgress: (progress) => {
+              if (activeScan) {
+                activeScan.progress = progress;
+              }
+            },
+          });
+          results.push(result);
+          if (activeScan) {
+            activeScan.results = results;
+          }
         }
-        const roots = currentScope === 'source' ? config.sourceFolders : config.backupFolders;
-        const result = await scanScope({
+        activeScan = {
+          ...activeScan,
+          running: false,
+          finishedAt: new Date().toISOString(),
+          results,
+        };
+        return results;
+      } catch (error) {
+        activeScan = {
+          ...activeScan,
+          running: false,
+          finishedAt: new Date().toISOString(),
+          error: error?.message ?? String(error),
+        };
+        throw error;
+      } finally {
+        if (activeScanController === controller) {
+          activeScanController = null;
+        }
+        if (activeScanPromise === jobPromise) {
+          activeScanPromise = null;
+        }
+      }
+    })();
+
+    activeScanPromise = jobPromise;
+    return jobPromise;
+  }
+
+  function startCopyJob({
+    filePaths,
+    backupRoot,
+    indexRootPath = null,
+    indexRealRootPath = null,
+    targetSubfolder,
+    sourceFolders,
+  }) {
+    const controller = new AbortController();
+    activeCopyController = controller;
+    activeCopyJob = {
+      running: true,
+      startedAt: new Date().toISOString(),
+      backupRoot,
+      targetSubfolder,
+      progress: {
+        processed: 0,
+        total: filePaths.length,
+        copiedCount: 0,
+        skippedCount: 0,
+        errorCount: 0,
+        currentPath: null,
+      },
+      result: null,
+      error: null,
+    };
+
+    const jobPromise = (async () => {
+      try {
+        const result = await copyMissingToBackup({
           db,
-          scope: currentScope,
-          roots,
-          excludeDirNames: config.excludeDirNames,
-          quarantineDir: config.quarantineDir,
-          signal,
+          filePaths,
+          backupRoot,
+          indexRootPath,
+          indexRealRootPath,
+          targetSubfolder,
+          sourceFolders,
+          signal: controller.signal,
+          auditLogger,
           onProgress: (progress) => {
-            if (activeScan) {
-              activeScan.progress = progress;
+            if (activeCopyJob) {
+              activeCopyJob.progress = progress;
             }
           },
         });
-        results.push(result);
-        activeScan.results = results;
+        activeCopyJob = {
+          ...activeCopyJob,
+          running: false,
+          finishedAt: new Date().toISOString(),
+          result,
+        };
+        return result;
+      } catch (error) {
+        activeCopyJob = {
+          ...activeCopyJob,
+          running: false,
+          finishedAt: new Date().toISOString(),
+          error: error?.message ?? String(error),
+        };
+        throw error;
+      } finally {
+        if (activeCopyController === controller) {
+          activeCopyController = null;
+        }
+        if (activeCopyPromise === jobPromise) {
+          activeCopyPromise = null;
+        }
       }
-      activeScan = {
-        ...activeScan,
-        running: false,
-        finishedAt: new Date().toISOString(),
-        results,
-      };
-      return results;
+    })();
+
+    activeCopyPromise = jobPromise;
+    return jobPromise;
+  }
+
+  async function triggerImmichRescanIfEnabled(config) {
+    if (!config.autoScanImmichAfterDelete || !config.immichApiKey) {
+      return { immichScanTriggered: false, immichScanError: null };
+    }
+    try {
+      const client = new ImmichClient({ url: config.immichUrl, apiKey: config.immichApiKey, fetchImpl });
+      await client.scanAllLibraries();
+      return { immichScanTriggered: true, immichScanError: null };
     } catch (error) {
-      activeScan = {
-        ...activeScan,
-        running: false,
-        finishedAt: new Date().toISOString(),
-        error: error?.message ?? String(error),
-      };
-      throw error;
-    } finally {
-      activeScanController = null;
+      return { immichScanTriggered: false, immichScanError: error?.message ?? String(error) };
     }
   }
 
@@ -338,13 +546,30 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
     });
   }
 
+  const isScanActiveForScope = (targetScope) =>
+    Boolean(activeScan?.running && (activeScan.requestedScope === 'all' || activeScan.requestedScope === targetScope));
+
+  const getUrlOrigin = (rawUrl) => {
+    try {
+      return new URL(rawUrl).origin;
+    } catch {
+      return null;
+    }
+  };
+
   const server = http.createServer(async (req, res) => {
-    const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
-    const pathname = parsedUrl.pathname;
     const method = req.method || 'GET';
 
     try {
-      assertLocalhostRequest(req);
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      } catch {
+        throw new HttpError(400, 'Malformed request URL');
+      }
+      const pathname = parsedUrl.pathname;
+
+      assertLocalhostRequest(req, boundPort);
 
       if (method === 'GET' && pathname === '/api/health') {
         sendJson(res, 200, { ok: true, platform: process.platform, dataDir: resolvedDataDir });
@@ -354,20 +579,84 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
       if (method === 'GET' && pathname === '/api/config') {
         const config = await configStore.load();
         sendJson(res, 200, {
-          config,
+          config: redactConfig(config),
           meta: {
             platform: process.platform,
             dataDir: resolvedDataDir,
             defaultPicturesDir: getDefaultPicturesDir(),
+            auditLogPath: auditLogger.logFilePath,
           },
         });
         return;
       }
 
       if (method === 'PUT' && pathname === '/api/config') {
+        const existing = await configStore.load();
         const body = await readJsonBody(req);
-        const saved = await configStore.save(body);
-        sendJson(res, 200, { config: saved });
+
+        const mergedInput = { ...body };
+        const defaultImmichUrl = createDefaultConfig(resolvedDataDir).immichUrl;
+        const existingOrigin = getUrlOrigin(existing.immichUrl);
+        const nextUrlRaw =
+          typeof body.immichUrl === 'string' && body.immichUrl.trim()
+            ? body.immichUrl.trim()
+            : defaultImmichUrl;
+        const nextOrigin = getUrlOrigin(nextUrlRaw);
+        const originChanged = Boolean(existingOrigin && nextOrigin && existingOrigin !== nextOrigin);
+
+        if (body.clearImmichApiKey === true) {
+          mergedInput.immichApiKey = '';
+        } else if (typeof body.immichApiKey !== 'string' || body.immichApiKey.trim() === '') {
+          mergedInput.immichApiKey = originChanged ? '' : existing.immichApiKey;
+        }
+
+        const validation = validateConfigInput(mergedInput, resolvedDataDir);
+        if (!validation.valid) {
+          sendError(res, 400, validation.errors.join(' '), {
+            errors: validation.errors,
+            warnings: validation.warnings,
+          });
+          return;
+        }
+
+        const saved = await configStore.save(validation.config);
+        const [sourceCheck, backupCheck] = await Promise.all([
+          checkRootAvailability(saved.sourceFolders),
+          checkRootAvailability(saved.backupFolders),
+        ]);
+        const warnings = [...validation.warnings];
+        if (originChanged && existing.immichApiKey && !saved.immichApiKey) {
+          warnings.push('Immich server URL changed — saved API key was cleared for security. Paste a key for the new server if needed.');
+        }
+        for (const item of sourceCheck) {
+          if (!item.available) {
+            warnings.push(`PC source folder not currently accessible: ${item.path} (${item.reason})`);
+          }
+        }
+        for (const item of backupCheck) {
+          if (!item.available) {
+            warnings.push(`Backup folder not currently connected: ${item.path} (${item.reason})`);
+          }
+        }
+
+        sendJson(res, 200, { config: redactConfig(saved), warnings });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/badges') {
+        const duplicateSummary = db.getExactDuplicateSummary('source');
+        const quarantine = db.getActiveQuarantineStats();
+        const sourceStats = db.getScopeStats('source');
+        const missingBackupCount = db.getMissingBackupCount();
+        const auditSummary = auditLogger.getSummary();
+        sendJson(res, 200, {
+          exactGroups: duplicateSummary.totalGroups,
+          quarantineActiveCount: quarantine.activeCount,
+          recycleBinCount: quarantine.recycleBinCount,
+          missingBackupCount,
+          totalSourceFiles: sourceStats.totalFiles,
+          auditTotalCount: auditSummary.totalCount,
+        });
         return;
       }
 
@@ -379,9 +668,10 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
         ]);
         const sourceStats = db.getScopeStats('source');
         const backupStats = db.getScopeStats('backup');
-        const duplicateSummary = buildExactDuplicateReport(db, config.preferredFolders, { limit: 0 }).summary;
-        const activeQuarantine = db.listSoftDeletes({ includeHistory: false });
-        const quarantineBytes = activeQuarantine.reduce((sum, item) => sum + Number(item.size || 0), 0);
+        const duplicateSummary = db.getExactDuplicateSummary('source');
+        const quarantine = db.getActiveQuarantineStats();
+        const missingBackupCount = db.getMissingBackupCount();
+        const auditSummary = auditLogger.getSummary();
         const client = new ImmichClient({ url: config.immichUrl, apiKey: config.immichApiKey, fetchImpl });
         const immich = await client.getStatus();
 
@@ -392,11 +682,11 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
           sourceAvailability,
           backupAvailability,
           duplicateSummary,
-          quarantine: {
-            activeCount: activeQuarantine.length,
-            activeBytes: quarantineBytes,
-          },
+          missingBackupCount,
+          quarantine,
+          auditSummary,
           activeScan,
+          activeCopyJob,
           latestScans: db.getLatestScans(6),
           immich,
         });
@@ -404,21 +694,30 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
       }
 
       if (method === 'POST' && pathname === '/api/scan') {
+        const body = await readJsonBody(req);
         if (activeScan?.running) {
           sendError(res, 409, 'A scan is already running');
           return;
         }
-        const body = await readJsonBody(req);
         const scope = ['source', 'backup', 'all'].includes(body.scope) ? body.scope : 'all';
+        if (activeCopyJob?.running && (scope === 'backup' || scope === 'all')) {
+          sendError(res, 409, 'Cannot start a backup scan while a backup copy job is running');
+          return;
+        }
+        if (activeSourceMutations > 0 && (scope === 'source' || scope === 'all')) {
+          sendError(res, 409, 'Cannot start a PC folder scan while soft-delete or restore is in progress');
+          return;
+        }
         const wait = parsedUrl.searchParams.get('wait') === 'true' || body.wait === true;
+        const jobPromise = startScanJob(scope);
 
         if (wait) {
-          const results = await runScanJob(scope);
+          const results = await jobPromise;
           sendJson(res, 200, { status: 'completed', results });
           return;
         }
 
-        runScanJob(scope).catch(() => {});
+        jobPromise.catch(() => {});
         sendJson(res, 202, { status: 'started', scope });
         return;
       }
@@ -447,13 +746,15 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
         const mediaType = parsedUrl.searchParams.get('mediaType') || 'all';
         const onlyWithPreferred = parsedUrl.searchParams.get('onlyWithPreferred') === 'true';
         const onlyCrossFolder = parsedUrl.searchParams.get('onlyCrossFolder') === 'true';
-        const limit = Math.min(Number.parseInt(parsedUrl.searchParams.get('limit') || '200', 10) || 200, 1000);
+        const limit = parseClampedInt(parsedUrl.searchParams.get('limit'), 200, 1, 1000);
+        const offset = parseClampedInt(parsedUrl.searchParams.get('offset'), 0, 0, 1_000_000);
         const report = buildExactDuplicateReport(db, config.preferredFolders, {
           search,
           mediaType,
           onlyWithPreferred,
           onlyCrossFolder,
           limit,
+          offset,
         });
         sendJson(res, 200, report);
         return;
@@ -471,85 +772,140 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
         }
         const client = new ImmichClient({ url: config.immichUrl, apiKey: config.immichApiKey, fetchImpl });
         const groups = await client.getVisualDuplicates(config.pathMappings);
-        sendJson(res, 200, { configured: true, groups });
+        const enrichedGroups = groups.map((group) => ({
+          ...group,
+          assets: group.assets.map((asset) => ({
+            ...asset,
+            isPreferred: asset.localPath
+              ? config.preferredFolders.some((pref) => isPathInside(asset.localPath, pref))
+              : false,
+          })),
+        }));
+        sendJson(res, 200, { configured: true, groups: enrichedGroups });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/soft-delete') {
         const config = await configStore.load();
         const body = await readJsonBody(req);
+        if (isScanActiveForScope('source')) {
+          sendError(res, 409, 'Cannot soft-delete files while a PC folder scan is running — wait or cancel the scan first');
+          return;
+        }
         const paths = Array.isArray(body.paths) ? body.paths : [];
         if (paths.length === 0) {
           sendError(res, 400, 'At least one file path is required');
           return;
         }
-        const result = await softDeleteFiles({
-          db,
-          paths,
-          config,
-          reason: typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : 'duplicate',
-          mode: body.mode === 'recycle-bin' || body.mode === 'quarantine' ? body.mode : config.softDeleteMode,
-        });
-
-        let immichScanTriggered = false;
-        if (result.deleted.length > 0 && config.autoScanImmichAfterDelete && config.immichApiKey) {
-          try {
-            const client = new ImmichClient({ url: config.immichUrl, apiKey: config.immichApiKey, fetchImpl });
-            await client.scanAllLibraries();
-            immichScanTriggered = true;
-          } catch {
-            immichScanTriggered = false;
-          }
+        activeSourceMutations += 1;
+        let result;
+        try {
+          result = await softDeleteFiles({
+            db,
+            paths,
+            config,
+            reason: typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : 'duplicate',
+            mode: body.mode === 'recycle-bin' || body.mode === 'quarantine' ? body.mode : config.softDeleteMode,
+            auditLogger,
+          });
+        } finally {
+          activeSourceMutations -= 1;
         }
 
-        sendJson(res, 200, { ...result, immichScanTriggered });
+        const immichScan =
+          result.deleted.length > 0
+            ? await triggerImmichRescanIfEnabled(config)
+            : { immichScanTriggered: false, immichScanError: null };
+
+        sendJson(res, 200, { ...result, ...immichScan });
         return;
       }
 
       if (method === 'GET' && pathname === '/api/quarantine') {
+        const config = await configStore.load();
         const includeHistory = parsedUrl.searchParams.get('includeHistory') === 'true';
-        const entries = db.listSoftDeletes({ includeHistory });
-        sendJson(res, 200, { entries });
+        const rawEntries = db.listSoftDeletes({ includeHistory });
+        const visibleEntries = includeHistory
+          ? rawEntries
+          : rawEntries.filter((entry) => entry.mode === 'quarantine');
+        const entries = visibleEntries.map((entry) => ({
+          ...entry,
+          previewable: entry.quarantinePath ? isBrowserPreviewable(entry.quarantinePath) : false,
+          mediaType: entry.quarantinePath ? classifyMediaType(entry.quarantinePath) : null,
+        }));
+        sendJson(res, 200, {
+          entries,
+          quarantineDir: config.quarantineDir,
+          stats: db.getActiveQuarantineStats(),
+        });
         return;
       }
 
       const restoreMatch = /^\/api\/quarantine\/([^/]+)\/restore$/.exec(pathname);
       if (method === 'POST' && restoreMatch) {
         const config = await configStore.load();
+        if (isScanActiveForScope('source')) {
+          sendError(res, 409, 'Cannot restore files while a PC folder scan is running — wait or cancel the scan first');
+          return;
+        }
         const id = decodeUriSegment(restoreMatch[1]);
-        const restored = await restoreSoftDeleteEntry({ db, id });
-        await reindexRestoredFile(restored.restoredPath, config).catch(() => {});
-        sendJson(res, 200, restored);
+        activeSourceMutations += 1;
+        let restored;
+        try {
+          restored = await restoreSoftDeleteEntry({ db, id, auditLogger });
+          await reindexRestoredFile(restored.restoredPath, config).catch(() => {});
+        } finally {
+          activeSourceMutations -= 1;
+        }
+        const immichScan = await triggerImmichRescanIfEnabled(config);
+        sendJson(res, 200, { ...restored, ...immichScan });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/quarantine/restore-batch') {
         const config = await configStore.load();
         const body = await readJsonBody(req);
+        if (isScanActiveForScope('source')) {
+          sendError(res, 409, 'Cannot restore files while a PC folder scan is running — wait or cancel the scan first');
+          return;
+        }
         const batchId = typeof body.batchId === 'string' ? body.batchId : '';
-        const active = db.listSoftDeletes({ includeHistory: false }).filter((item) => item.batchId === batchId);
+        const active = db
+          .listSoftDeletes({ includeHistory: false })
+          .filter((item) => item.batchId === batchId && item.mode === 'quarantine');
         const restored = [];
         const errors = [];
-        for (const item of active) {
-          try {
-            const result = await restoreSoftDeleteEntry({ db, id: item.id });
-            await reindexRestoredFile(result.restoredPath, config).catch(() => {});
-            restored.push(result);
-          } catch (error) {
-            errors.push({ id: item.id, message: error?.message ?? String(error) });
+        activeSourceMutations += 1;
+        try {
+          for (const item of active) {
+            try {
+              const result = await restoreSoftDeleteEntry({ db, id: item.id, auditLogger });
+              await reindexRestoredFile(result.restoredPath, config).catch(() => {});
+              restored.push(result);
+            } catch (error) {
+              errors.push({ id: item.id, message: error?.message ?? String(error) });
+            }
           }
+        } finally {
+          activeSourceMutations -= 1;
         }
-        sendJson(res, 200, { batchId, restored, errors });
+        const immichScan =
+          restored.length > 0
+            ? await triggerImmichRescanIfEnabled(config)
+            : { immichScanTriggered: false, immichScanError: null };
+        sendJson(res, 200, { batchId, restored, errors, ...immichScan });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/quarantine/purge-all') {
-        const active = db.listSoftDeletes({ includeHistory: false });
+        const active = db
+          .listSoftDeletes({ includeHistory: false })
+          .filter((item) => item.mode === 'quarantine' && item.quarantinePath);
         const purged = [];
         const errors = [];
         for (const item of active) {
           try {
-            purged.push(await purgeSoftDeleteEntry({ db, id: item.id }));
+            purged.push(await purgeSoftDeleteEntry({ db, id: item.id, auditLogger }));
           } catch (error) {
             errors.push({ id: item.id, message: error?.message ?? String(error) });
           }
@@ -561,19 +917,29 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
       const purgeMatch = /^\/api\/quarantine\/([^/]+)$/.exec(pathname);
       if (method === 'DELETE' && purgeMatch) {
         const id = decodeUriSegment(purgeMatch[1]);
-        const result = await purgeSoftDeleteEntry({ db, id });
+        const result = await purgeSoftDeleteEntry({ db, id, auditLogger });
         sendJson(res, 200, result);
         return;
       }
 
       if (method === 'GET' && pathname === '/api/backup/validate') {
         const config = await configStore.load();
-        const limit = Math.min(Number.parseInt(parsedUrl.searchParams.get('limit') || '500', 10) || 500, 5000);
+        const limit = parseClampedInt(parsedUrl.searchParams.get('limit'), 500, 1, 5000);
+        const offset = parseClampedInt(parsedUrl.searchParams.get('offset'), 0, 0, 1_000_000);
+        const missingOffsetParam = parsedUrl.searchParams.get('missingOffset');
+        const relocatedOffsetParam = parsedUrl.searchParams.get('relocatedOffset');
+        const missingOffset =
+          missingOffsetParam !== null ? parseClampedInt(missingOffsetParam, offset, 0, 1_000_000) : offset;
+        const relocatedOffset =
+          relocatedOffsetParam !== null ? parseClampedInt(relocatedOffsetParam, offset, 0, 1_000_000) : offset;
         const report = await validateBackup({
           db,
           sourceFolders: config.sourceFolders,
           backupFolders: config.backupFolders,
           limit,
+          offset,
+          missingOffset,
+          relocatedOffset,
         });
         sendJson(res, 200, report);
         return;
@@ -587,45 +953,80 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
           sourceFolders: config.sourceFolders,
           backupFolders: config.backupFolders,
           limit: 1_000_000,
+          offset: 0,
         });
 
         if (format === 'csv') {
-          const lines = ['status,source_path,relative_path,size_bytes,sha256'];
-          for (const item of report.missingFromBackup) {
-            lines.push(
-              ['MISSING_FROM_BACKUP', item.path, item.relativePath, item.size, item.sha256]
-                .map(escapeCsvCell)
-                .join(','),
-            );
-          }
-          const csv = lines.join('\n') + '\n';
           res.writeHead(200, {
+            ...BASE_SECURITY_HEADERS,
             'Content-Type': 'text/csv; charset=utf-8',
             'Content-Disposition': 'attachment; filename="backup-missing-report.csv"',
-            'Content-Length': Buffer.byteLength(csv),
+            'Cache-Control': 'no-store',
           });
-          res.end(csv);
+          res.write('status,source_path,relative_path,size_bytes,sha256\n');
+          for (const item of report.missingFromBackup) {
+            res.write(
+              ['MISSING_FROM_BACKUP', item.path, item.relativePath, item.size, item.sha256]
+                .map(escapeCsvCell)
+                .join(',') + '\n',
+            );
+          }
+          res.end();
           return;
         }
 
-        const payload = JSON.stringify(report, null, 2);
         res.writeHead(200, {
+          ...BASE_SECURITY_HEADERS,
           'Content-Type': 'application/json; charset=utf-8',
           'Content-Disposition': 'attachment; filename="backup-validation-report.json"',
-          'Content-Length': Buffer.byteLength(payload),
+          'Cache-Control': 'no-store',
         });
-        res.end(payload);
+        res.write('{\n');
+        res.write(`  "summary": ${JSON.stringify(report.summary)},\n`);
+        res.write(`  "sourceAvailability": ${JSON.stringify(report.sourceAvailability)},\n`);
+        res.write(`  "backupAvailability": ${JSON.stringify(report.backupAvailability)},\n`);
+        res.write(`  "backupOnlyFolderSummary": ${JSON.stringify(report.backupOnlyFolderSummary)},\n`);
+        res.write('  "missingFromBackup": [\n');
+        for (let i = 0; i < report.missingFromBackup.length; i += 1) {
+          const comma = i + 1 < report.missingFromBackup.length ? ',' : '';
+          res.write(`    ${JSON.stringify(report.missingFromBackup[i])}${comma}\n`);
+        }
+        res.write('  ],\n  "backedUpRelocated": [\n');
+        for (let i = 0; i < report.backedUpRelocated.length; i += 1) {
+          const comma = i + 1 < report.backedUpRelocated.length ? ',' : '';
+          res.write(`    ${JSON.stringify(report.backedUpRelocated[i])}${comma}\n`);
+        }
+        res.write('  ]\n}\n');
+        res.end();
         return;
       }
 
       if (method === 'POST' && pathname === '/api/backup/copy-missing') {
-        const config = await configStore.load();
         const body = await readJsonBody(req);
+        if (activeCopyJob?.running) {
+          sendError(res, 409, 'A backup copy job is already running');
+          return;
+        }
+        if (isScanActiveForScope('backup')) {
+          sendError(res, 409, 'Cannot copy files to backup while a backup scan is running — wait or cancel the scan first');
+          return;
+        }
         const paths = Array.isArray(body.paths) ? body.paths : [];
-        const backupRoot =
+        if (paths.length === 0) {
+          sendError(res, 400, 'At least one file path is required');
+          return;
+        }
+
+        const config = await configStore.load();
+        let backupRoot =
           typeof body.backupRoot === 'string' && body.backupRoot.trim()
             ? path.resolve(body.backupRoot.trim())
-            : config.backupFolders[0];
+            : null;
+        if (!backupRoot) {
+          const availability = await checkRootAvailability(config.backupFolders);
+          const firstAvailable = availability.find((item) => item.available);
+          backupRoot = firstAvailable ? firstAvailable.path : config.backupFolders[0];
+        }
         if (!backupRoot) {
           sendError(res, 400, 'No backup folder configured');
           return;
@@ -634,27 +1035,217 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
           sendError(res, 403, 'Target backup folder must be inside a configured backup folder');
           return;
         }
+
+        let backupRootInfo;
+        try {
+          backupRootInfo = await stat(backupRoot);
+        } catch (error) {
+          sendError(
+            res,
+            400,
+            `Backup destination ${backupRoot} is unavailable (${error?.code ?? 'not connected'}) — connect your backup drive and try again`,
+          );
+          return;
+        }
+        if (!backupRootInfo.isDirectory()) {
+          sendError(res, 400, `Backup destination ${backupRoot} is not a directory`);
+          return;
+        }
+
+        const realBackupRoot = await realpath(backupRoot);
+        const validBackupFolders = config.backupFolders.filter(Boolean);
+        const realConfiguredBackupRoots = await resolveRealRoots(validBackupFolders);
+        const matchedBackupIndex = validBackupFolders.findIndex(
+          (root, idx) =>
+            isPathInside(backupRoot, root) && isPathInside(realBackupRoot, realConfiguredBackupRoots[idx]),
+        );
+        if (matchedBackupIndex === -1) {
+          sendError(res, 403, 'Target backup folder resolves outside configured backup folders');
+          return;
+        }
+        const configuredBackupRoot = validBackupFolders[matchedBackupIndex];
+        const configuredRealBackupRoot = realConfiguredBackupRoots[matchedBackupIndex];
+
         const targetSubfolder =
           typeof body.targetSubfolder === 'string' ? body.targetSubfolder.trim() : 'SyncedFromPC';
-        const resolvedSubfolder = targetSubfolder ? path.resolve(backupRoot, targetSubfolder) : backupRoot;
-        if (!isPathInside(resolvedSubfolder, backupRoot)) {
+        const resolvedSubfolder = targetSubfolder ? path.resolve(realBackupRoot, targetSubfolder) : realBackupRoot;
+        if (!isPathInside(resolvedSubfolder, realBackupRoot)) {
           sendError(res, 403, 'Target subfolder must remain inside the configured backup folder');
           return;
         }
-        const result = await copyMissingToBackup({
-          db,
+        await assertDestinationInsideRoot(resolvedSubfolder, realBackupRoot);
+
+        if (activeCopyJob?.running) {
+          sendError(res, 409, 'A backup copy job is already running');
+          return;
+        }
+        if (isScanActiveForScope('backup')) {
+          sendError(res, 409, 'Cannot copy files to backup while a backup scan is running — wait or cancel the scan first');
+          return;
+        }
+
+        const jobPromise = startCopyJob({
           filePaths: paths,
-          backupRoot,
+          backupRoot: realBackupRoot,
+          indexRootPath: configuredBackupRoot,
+          indexRealRootPath: configuredRealBackupRoot,
           targetSubfolder,
           sourceFolders: config.sourceFolders,
         });
+
+        if (body.async === true || parsedUrl.searchParams.get('async') === 'true') {
+          jobPromise.catch(() => {});
+          sendJson(res, 202, { status: 'started', total: paths.length, backupRoot: realBackupRoot, targetSubfolder });
+          return;
+        }
+
+        const result = await jobPromise;
         sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/backup/copy-status') {
+        sendJson(res, 200, { activeCopyJob });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/backup/copy-cancel') {
+        if (activeCopyController) {
+          activeCopyController.abort();
+          sendJson(res, 200, { cancelled: true });
+          return;
+        }
+        sendJson(res, 200, { cancelled: false });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/audit-logs') {
+        const action = parsedUrl.searchParams.get('action') || 'all';
+        const status = parsedUrl.searchParams.get('status') || 'all';
+        const search = parsedUrl.searchParams.get('search') || '';
+        const limit = parseClampedInt(parsedUrl.searchParams.get('limit'), 100, 1, 1000);
+        const offset = parseClampedInt(parsedUrl.searchParams.get('offset'), 0, 0, 1_000_000);
+        const listed = auditLogger.list({ action, status, search, limit, offset });
+        sendJson(res, 200, {
+          entries: listed.entries,
+          totalCount: listed.totalCount,
+          limit,
+          offset,
+          hasMore: offset + limit < listed.totalCount,
+          summary: auditLogger.getSummary(),
+          logFilePath: auditLogger.logFilePath,
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/audit-logs/export') {
+        const formatParam = parsedUrl.searchParams.get('format') || 'csv';
+        const format = formatParam === 'json' || formatParam === 'jsonl' ? formatParam : 'csv';
+        const action = parsedUrl.searchParams.get('action') || 'all';
+        const status = parsedUrl.searchParams.get('status') || 'all';
+        const search = parsedUrl.searchParams.get('search') || '';
+        const listed = auditLogger.list({ action, status, search, limit: 100_000, offset: 0 });
+
+        if (format === 'csv') {
+          res.writeHead(200, {
+            ...BASE_SECURITY_HEADERS,
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="image-audit-logs.csv"',
+            'Cache-Control': 'no-store',
+          });
+          res.write(
+            'timestamp,action,status,source_path,destination_path,size_bytes,sha256,mode,batch_id,reason,error_message\n',
+          );
+          for (const item of listed.entries) {
+            res.write(
+              [
+                item.timestamp,
+                item.action,
+                item.status,
+                item.sourcePath ?? '',
+                item.destinationPath ?? '',
+                item.size,
+                item.sha256 ?? '',
+                item.mode ?? '',
+                item.batchId ?? '',
+                item.reason ?? '',
+                item.errorMessage ?? '',
+              ]
+                .map(escapeCsvCell)
+                .join(',') + '\n',
+            );
+          }
+          res.end();
+          return;
+        }
+
+        if (format === 'jsonl') {
+          res.writeHead(200, {
+            ...BASE_SECURITY_HEADERS,
+            'Content-Type': 'application/x-ndjson; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="image-audit-logs.jsonl"',
+            'Cache-Control': 'no-store',
+          });
+          for (const item of listed.entries) {
+            res.write(JSON.stringify(item) + '\n');
+          }
+          res.end();
+          return;
+        }
+
+        res.writeHead(200, {
+          ...BASE_SECURITY_HEADERS,
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="image-audit-logs.json"',
+          'Cache-Control': 'no-store',
+        });
+        res.write('{\n');
+        res.write(`  "summary": ${JSON.stringify(auditLogger.getSummary())},\n`);
+        res.write(`  "totalCount": ${listed.totalCount},\n`);
+        res.write('  "entries": [\n');
+        for (let i = 0; i < listed.entries.length; i += 1) {
+          const comma = i + 1 < listed.entries.length ? ',' : '';
+          res.write(`    ${JSON.stringify(listed.entries[i])}${comma}\n`);
+        }
+        res.write('  ]\n}\n');
+        res.end();
         return;
       }
 
       if (method === 'GET' && pathname === '/api/immich/status') {
         const config = await configStore.load();
         const client = new ImmichClient({ url: config.immichUrl, apiKey: config.immichApiKey, fetchImpl });
+        sendJson(res, 200, await client.getStatus());
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/immich/test') {
+        const config = await configStore.load();
+        const body = await readJsonBody(req);
+        const candidateUrl =
+          typeof body.immichUrl === 'string' && body.immichUrl.trim()
+            ? body.immichUrl.trim()
+            : config.immichUrl;
+        let parsedImmichUrl;
+        try {
+          parsedImmichUrl = new URL(candidateUrl);
+        } catch {
+          sendError(res, 400, 'Immich Server URL must start with http:// or https://');
+          return;
+        }
+        if (parsedImmichUrl.protocol !== 'http:' && parsedImmichUrl.protocol !== 'https:') {
+          sendError(res, 400, 'Immich Server URL must start with http:// or https://');
+          return;
+        }
+        const savedOrigin = getUrlOrigin(config.immichUrl);
+        const sameOrigin = Boolean(savedOrigin && parsedImmichUrl.origin === savedOrigin);
+        const candidateKey =
+          typeof body.immichApiKey === 'string' && body.immichApiKey.trim()
+            ? body.immichApiKey.trim()
+            : body.clearImmichApiKey === true || !sameOrigin
+              ? ''
+              : config.immichApiKey;
+        const client = new ImmichClient({ url: candidateUrl, apiKey: candidateKey, fetchImpl });
         sendJson(res, 200, await client.getStatus());
         return;
       }
@@ -678,9 +1269,12 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
           sendError(res, 400, 'Immich API key is not configured');
           return;
         }
+        const sizeParam = parsedUrl.searchParams.get('size') === 'preview' ? 'preview' : 'thumbnail';
         const client = new ImmichClient({ url: config.immichUrl, apiKey: config.immichApiKey, fetchImpl });
-        const { contentType, buffer } = await client.fetchThumbnail(decodeUriSegment(thumbMatch[1]));
+        const { contentType, buffer } = await client.fetchThumbnail(decodeUriSegment(thumbMatch[1]), sizeParam);
         res.writeHead(200, {
+          ...BASE_SECURITY_HEADERS,
+          'Content-Security-Policy': "default-src 'none'; sandbox",
           'Content-Type': contentType,
           'Content-Length': buffer.length,
           'Cache-Control': 'private, max-age=300',
@@ -689,14 +1283,14 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
         return;
       }
 
-      if (method === 'GET' && pathname === '/api/preview') {
+      if ((method === 'GET' || method === 'HEAD') && pathname === '/api/preview') {
         const targetPath = parsedUrl.searchParams.get('path');
         if (!targetPath) {
           sendError(res, 400, 'Missing path query parameter');
           return;
         }
         const config = await configStore.load();
-        await servePreviewFile(req, res, targetPath, config);
+        await servePreviewFile(req, res, targetPath, config, method === 'HEAD');
         return;
       }
 
@@ -707,8 +1301,18 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
 
       sendError(res, 404, 'Not found');
     } catch (error) {
-      const statusCode = error instanceof HttpError ? error.statusCode : 500;
-      sendError(res, statusCode, error?.message ?? String(error));
+      const statusCode =
+        error instanceof HttpError
+          ? error.statusCode
+          : Number.isInteger(error?.statusCode)
+            ? error.statusCode
+            : 500;
+      const extra = error instanceof HttpError ? error.extra : null;
+      if (!res.headersSent) {
+        sendError(res, statusCode, error?.message ?? String(error), extra);
+      } else if (!res.writableEnded) {
+        res.end();
+      }
     }
   });
 
@@ -716,28 +1320,42 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
     server,
     db,
     configStore,
+    auditLogger,
     start(port = 3005, host = '127.0.0.1') {
       return new Promise((resolve, reject) => {
         server.once('error', reject);
         server.listen(port, host, () => {
           server.removeListener('error', reject);
           const address = server.address();
+          boundPort = typeof address === 'object' && address ? address.port : port;
           resolve({
             host,
-            port: typeof address === 'object' && address ? address.port : port,
+            port: boundPort,
           });
         });
       });
     },
-    close() {
-      return new Promise((resolve) => {
-        if (activeScanController) {
-          activeScanController.abort();
-        }
+    async close() {
+      if (activeScanController) {
+        activeScanController.abort();
+      }
+      if (activeCopyController) {
+        activeCopyController.abort();
+      }
+      if (activeScanPromise) {
+        await activeScanPromise.catch(() => {});
+      }
+      if (activeCopyPromise) {
+        await activeCopyPromise.catch(() => {});
+      }
+      await auditLogger.flush();
+      await new Promise((resolve) => {
         server.close(() => {
           db.close();
           resolve();
         });
+        server.closeIdleConnections?.();
+        server.closeAllConnections?.();
       });
     },
   };

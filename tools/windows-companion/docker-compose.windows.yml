@@ -7,7 +7,7 @@ services:
     volumes:
       - ${UPLOAD_LOCATION}:/data
       - "${MY_PICTURES_LOCATION}:/mnt/media/my-pictures:ro"
-      - "${EXTRA_PHOTOS_LOCATION}:/mnt/media/extra-photos:ro"
+      - "${EXTRA_PHOTOS_LOCATION:-${MY_PICTURES_LOCATION}}:/mnt/media/extra-photos:ro"
     env_file:
       - .env
     ports:

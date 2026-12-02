@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { CompanionDatabase } from '../src/database.mjs';
 import { classifyMediaType, getMimeType, isBrowserPreviewable } from '../src/media.mjs';
-import { checkRootAvailability, scanScope } from '../src/scanner.mjs';
+import { checkRootAvailability, hashFileSha256, scanScope } from '../src/scanner.mjs';
 
 test('scanScope indexes media incrementally, reuses unchanged hashes, and prunes removed files', async () => {
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-scan-'));
@@ -76,6 +76,14 @@ test('scanScope indexes media incrementally, reuses unchanged hashes, and prunes
     assert.equal(third.totalFiles, 1);
     assert.equal(third.hashedFiles, 1);
     assert.equal(third.removedFiles, 1);
+
+    const emptyScan = await scanScope({
+      db,
+      scope: 'source',
+      roots: [],
+    });
+    assert.equal(emptyScan.removedFiles, 1);
+    assert.equal(db.getFilesByScope('source').length, 0);
   } finally {
     db.close();
     await rm(tempRoot, { recursive: true, force: true });
@@ -113,33 +121,131 @@ test('scanScope preserves cached backup entries when an external drive root is d
   }
 });
 
-test('scanScope honors AbortSignal cancellation without pruning previously indexed files', async () => {
+test('scanScope honors pre-aborted and mid-scan AbortSignal without pruning or losing concurrent writes', async () => {
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-abort-'));
   const photosDir = path.join(tempRoot, 'Photos');
   const db = new CompanionDatabase(path.join(tempRoot, 'test.sqlite'));
 
   try {
     await mkdir(photosDir, { recursive: true });
-    await writeFile(path.join(photosDir, 'one.jpg'), 'one-bytes');
-    await writeFile(path.join(photosDir, 'two.jpg'), 'two-bytes');
+    for (let i = 0; i < 30; i += 1) {
+      await writeFile(path.join(photosDir, `img_${String(i).padStart(3, '0')}.jpg`), `bytes-${i}`);
+    }
 
     await scanScope({ db, scope: 'source', roots: [photosDir] });
-    assert.equal(db.getFilesByScope('source').length, 2);
+    assert.equal(db.getFilesByScope('source').length, 30);
 
-    const controller = new AbortController();
-    controller.abort();
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const cancelledPre = await scanScope({
+      db,
+      scope: 'source',
+      roots: [],
+      signal: preAborted.signal,
+    });
+    assert.equal(cancelledPre.status, 'cancelled');
+    assert.equal(cancelledPre.removedFiles, 0);
+    assert.equal(db.getFilesByScope('source').length, 30);
 
-    const cancelled = await scanScope({
+    await assert.rejects(
+      () => hashFileSha256(path.join(photosDir, 'img_000.jpg'), preAborted.signal),
+      (err) => err?.name === 'AbortError',
+    );
+
+    const midController = new AbortController();
+    let abortedMid = false;
+    const cancelledMid = await scanScope({
       db,
       scope: 'source',
       roots: [photosDir],
-      signal: controller.signal,
+      signal: midController.signal,
+      onProgress: (progress) => {
+        if (progress.totalFiles >= 25 && !abortedMid) {
+          abortedMid = true;
+          midController.abort();
+        }
+      },
+    });
+    assert.equal(cancelledMid.status, 'cancelled');
+    assert.equal(abortedMid, true);
+    assert.equal(db.getFilesByScope('source').length, 30);
+  } finally {
+    db.close();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('scanScope flushes >200 batch commits, records read errors, and isolates concurrent DB mutations', async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-batch-'));
+  const photosDir = path.join(tempRoot, 'ManyPhotos');
+  const blockedDir = path.join(photosDir, 'NoAccess');
+  const db = new CompanionDatabase(path.join(tempRoot, 'test.sqlite'));
+
+  try {
+    await mkdir(blockedDir, { recursive: true });
+    for (let i = 0; i < 205; i += 1) {
+      await writeFile(path.join(photosDir, `photo_${String(i).padStart(3, '0')}.jpg`), `content-${i}`);
+    }
+
+    const canTestChmod = process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0;
+    if (canTestChmod) {
+      await chmod(blockedDir, 0o000);
+    }
+
+    let concurrentWriteDone = false;
+    const result = await scanScope({
+      db,
+      scope: 'source',
+      roots: [photosDir],
+      onProgress: (progress) => {
+        if (!concurrentWriteDone && progress.totalFiles >= 25) {
+          concurrentWriteDone = true;
+          db.insertSoftDelete({
+            id: 'concurrent-entry',
+            batchId: 'batch-concurrent',
+            originalPath: path.join(photosDir, 'concurrent.jpg'),
+            quarantinePath: null,
+            sha256: 'abc',
+            size: 10,
+            mode: 'quarantine',
+            reason: 'concurrent-check',
+            deletedAt: new Date().toISOString(),
+          });
+        }
+      },
     });
 
-    assert.equal(cancelled.status, 'cancelled');
-    assert.equal(cancelled.removedFiles, 0);
-    assert.equal(db.getFilesByScope('source').length, 2);
+    assert.equal(result.status, 'completed');
+    assert.equal(result.totalFiles, 205);
+    assert.equal(db.getFilesByScope('source').length, 205);
+    assert.ok(db.getSoftDeleteById('concurrent-entry'));
+    if (canTestChmod) {
+      assert.ok(result.errors.length >= 1);
+      const latest = db.getLatestScans(1)[0];
+      assert.ok(latest.errorCount >= 1);
+      assert.ok(latest.errors.length >= 1);
+    }
+
+    assert.throws(() => {
+      db.runInTransaction(() => {
+        db.insertSoftDelete({
+          id: 'rollback-entry',
+          batchId: 'batch-rb',
+          originalPath: '/tmp/rb.jpg',
+          quarantinePath: null,
+          sha256: 'rb',
+          size: 5,
+          mode: 'quarantine',
+          reason: 'rollback-test',
+          deletedAt: new Date().toISOString(),
+        });
+        throw new Error('force-rollback');
+      });
+    }, /force-rollback/);
+    assert.equal(db.getSoftDeleteById('rollback-entry'), undefined);
   } finally {
+    await chmod(blockedDir, 0o755).catch(() => {});
+    db.close();
     db.close();
     await rm(tempRoot, { recursive: true, force: true });
   }

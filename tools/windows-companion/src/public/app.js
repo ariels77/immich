@@ -1,12 +1,36 @@
 const state = {
   activeTab: 'overview',
   config: null,
+  meta: null,
   exactGroups: [],
+  exactSummary: null,
+  exactOffset: 0,
+  exactLimit: 200,
+  exactRequestSeq: 0,
+  exactSearchTimer: null,
   exactSelections: new Map(),
   visualGroups: [],
   visualSelections: new Map(),
+  visualDeletedPaths: new Set(),
   backupReport: null,
+  backupMissingItems: [],
+  backupRelocatedItems: [],
+  backupUncheckedMissing: new Set(),
+  backupMissingOffset: 0,
+  backupRelocatedOffset: 0,
+  backupLimit: 500,
+  quarantineEntries: [],
+  quarantineStats: { activeCount: 0, activeBytes: 0, recycleBinCount: 0 },
+  quarantineDir: '',
+  auditEntries: [],
+  auditOffset: 0,
+  auditLimit: 100,
+  auditRequestSeq: 0,
+  auditSearchTimer: null,
   scanPollTimer: null,
+  copyPollTimer: null,
+  lastFocusedElement: null,
+  confirmResolve: null,
 };
 
 function escapeHtml(value) {
@@ -19,8 +43,8 @@ function escapeHtml(value) {
 }
 
 function formatBytes(bytes) {
-  const num = Number(bytes || 0);
-  if (num === 0) {
+  const num = Number(bytes);
+  if (!Number.isFinite(num) || num <= 0) {
     return '0 B';
   }
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -37,17 +61,67 @@ function formatDate(value) {
   return Number.isNaN(date.getTime()) ? '-' : date.toLocaleString();
 }
 
+function splitFilePath(fullPath) {
+  const str = String(fullPath || '');
+  const lastSep = Math.max(str.lastIndexOf('\\'), str.lastIndexOf('/'));
+  if (lastSep < 0) {
+    return { name: str, dir: '' };
+  }
+  return {
+    name: str.slice(lastSep + 1),
+    dir: str.slice(0, lastSep),
+  };
+}
+
+function joinPathDisplay(rootPath, subPath) {
+  if (!rootPath) {
+    return subPath || '';
+  }
+  if (!subPath) {
+    return rootPath;
+  }
+  const sep = rootPath.includes('\\') ? '\\' : '/';
+  const trimmedRoot = rootPath.replace(/[\\/]+$/, '');
+  const trimmedSub = subPath.replace(/^[\\/]+/, '').replaceAll(sep === '\\' ? '/' : '\\', sep);
+  return `${trimmedRoot}${sep}${trimmedSub}`;
+}
+
+function formatErrorDetails(errors) {
+  if (!Array.isArray(errors) || errors.length === 0) {
+    return '';
+  }
+  const firstMsg = errors[0]?.message || 'Unknown error';
+  const more = errors.length > 1 ? ' See Audit Log for full details.' : '';
+  return ` — ${firstMsg}.${more}`;
+}
+
+function formatCopyJobSummary(job) {
+  if (job?.error) {
+    return `Backup copy failed: ${job.error}`;
+  }
+  const res = job?.result;
+  if (!res) {
+    return null;
+  }
+  const skippedText = res.skipped?.length ? `, ${res.skipped.length} already backed up` : '';
+  const cancelledText = res.cancelled ? ' (cancelled)' : '';
+  const errCount = res.errors?.length || 0;
+  const errDetails = formatErrorDetails(res.errors);
+  return `Copied ${res.copied.length} file(s) with SHA-256 verification${skippedText}, ${errCount} error(s)${cancelledText}${errDetails}`;
+}
+
 function previewUrl(filePath) {
   return `/api/preview?path=${encodeURIComponent(filePath)}`;
 }
 
 async function api(url, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (options.body !== undefined && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
   const response = await fetch(url, {
     ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(options.headers || {}),
-    },
+    headers,
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -60,46 +134,141 @@ function showToast(message, actionLabel = null, onAction = null) {
   const container = document.getElementById('toast-container');
   const toast = document.createElement('div');
   toast.className = 'toast';
+  toast.setAttribute('role', 'status');
+
   const span = document.createElement('span');
   span.textContent = message;
   toast.appendChild(span);
 
+  const actionsWrap = document.createElement('div');
+  actionsWrap.className = 'toast-actions';
+
   if (actionLabel && onAction) {
     const button = document.createElement('button');
-    button.className = 'btn btn-secondary btn-sm';
+    button.type = 'button';
+    button.className = 'btn btn-secondary btn-sm toast-action-btn';
     button.textContent = actionLabel;
     button.addEventListener('click', async () => {
       button.disabled = true;
-      await onAction();
-      toast.remove();
+      try {
+        await onAction();
+      } catch (error) {
+        showToast(error?.message || 'Action failed');
+      } finally {
+        toast.remove();
+      }
     });
-    toast.appendChild(button);
+    actionsWrap.appendChild(button);
   }
 
+  const dismissBtn = document.createElement('button');
+  dismissBtn.type = 'button';
+  dismissBtn.className = 'btn btn-ghost btn-xs';
+  dismissBtn.setAttribute('aria-label', 'Dismiss notification');
+  dismissBtn.textContent = '✕';
+  dismissBtn.addEventListener('click', () => toast.remove());
+  actionsWrap.appendChild(dismissBtn);
+
+  toast.appendChild(actionsWrap);
   container.appendChild(toast);
-  setTimeout(() => toast.remove(), 7000);
+  const ttl = actionLabel ? 12000 : 7000;
+  setTimeout(() => toast.remove(), ttl);
+}
+
+function openConfirmDialog({ title, message, detail = '', confirmLabel = 'Confirm', confirmVariant = 'danger' }) {
+  const modal = document.getElementById('confirm-modal');
+  const titleEl = document.getElementById('confirm-modal-title');
+  const msgEl = document.getElementById('confirm-modal-message');
+  const detailEl = document.getElementById('confirm-modal-detail');
+  const okBtn = document.getElementById('confirm-modal-ok');
+  const cancelBtn = document.getElementById('confirm-modal-cancel');
+
+  state.lastFocusedElement = document.activeElement;
+  titleEl.textContent = title;
+  msgEl.textContent = message;
+  if (detail) {
+    detailEl.textContent = detail;
+    detailEl.classList.remove('hidden');
+  } else {
+    detailEl.textContent = '';
+    detailEl.classList.add('hidden');
+  }
+  okBtn.textContent = confirmLabel;
+  okBtn.className = `btn ${confirmVariant === 'primary' ? 'btn-primary' : 'btn-danger'}`;
+  modal.classList.remove('hidden');
+  if (confirmVariant === 'danger') {
+    cancelBtn.focus();
+  } else {
+    okBtn.focus();
+  }
+
+  return new Promise((resolve) => {
+    state.confirmResolve = resolve;
+  });
+}
+
+function closeConfirmDialog(accepted) {
+  const modal = document.getElementById('confirm-modal');
+  if (modal.classList.contains('hidden')) {
+    return;
+  }
+  modal.classList.add('hidden');
+  const resolve = state.confirmResolve;
+  state.confirmResolve = null;
+  if (state.lastFocusedElement && typeof state.lastFocusedElement.focus === 'function') {
+    state.lastFocusedElement.focus();
+  }
+  if (resolve) {
+    resolve(Boolean(accepted));
+  }
 }
 
 function openLightbox(title, mediaUrl, isVideo) {
   const lightbox = document.getElementById('lightbox');
   const titleEl = document.getElementById('lightbox-title');
   const bodyEl = document.getElementById('lightbox-body');
+  state.lastFocusedElement = document.activeElement;
   titleEl.textContent = title;
   bodyEl.innerHTML = isVideo
     ? `<video controls autoplay src="${escapeHtml(mediaUrl)}"></video>`
     : `<img src="${escapeHtml(mediaUrl)}" alt="${escapeHtml(title)}" />`;
   lightbox.classList.remove('hidden');
+  document.getElementById('lightbox-close').focus();
 }
 
 function closeLightbox() {
-  document.getElementById('lightbox').classList.add('hidden');
+  const lightbox = document.getElementById('lightbox');
+  if (lightbox.classList.contains('hidden')) {
+    return;
+  }
+  lightbox.classList.add('hidden');
   document.getElementById('lightbox-body').innerHTML = '';
+  if (state.lastFocusedElement && typeof state.lastFocusedElement.focus === 'function') {
+    state.lastFocusedElement.focus();
+  }
+}
+
+function copyTextToClipboard(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    navigator.clipboard
+      .writeText(text)
+      .then(() => showToast('Path copied to clipboard'))
+      .catch(() => showToast(text));
+    return;
+  }
+  showToast(text);
 }
 
 function switchTab(tabName) {
   state.activeTab = tabName;
   document.querySelectorAll('.nav-item').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.tab === tabName);
+    const active = btn.dataset.tab === tabName;
+    btn.classList.toggle('active', active);
+    if (active) {
+      btn.setAttribute('aria-current', 'page');
+    } else {
+      btn.removeAttribute('aria-current');
+    }
   });
   document.querySelectorAll('.tab-panel').forEach((panel) => {
     panel.classList.toggle('active', panel.id === `tab-${tabName}`);
@@ -108,13 +277,15 @@ function switchTab(tabName) {
   if (tabName === 'overview') {
     loadOverview();
   } else if (tabName === 'exact-duplicates') {
-    loadExactDuplicates();
+    loadExactDuplicates(false);
   } else if (tabName === 'visual-duplicates') {
     loadVisualDuplicates();
   } else if (tabName === 'backup') {
-    loadBackupValidation();
+    loadBackupValidation('reset');
   } else if (tabName === 'quarantine') {
     loadQuarantine();
+  } else if (tabName === 'audit') {
+    loadAuditLogs(false);
   } else if (tabName === 'settings') {
     loadSettings();
   }
@@ -127,6 +298,14 @@ function updateScanBanner(activeScan) {
     if (state.scanPollTimer) {
       clearInterval(state.scanPollTimer);
       state.scanPollTimer = null;
+      if (activeScan?.error) {
+        showToast(`Scan failed: ${activeScan.error}`);
+      } else if (Array.isArray(activeScan?.results)) {
+        const totalErrors = activeScan.results.reduce((sum, r) => sum + (r.errors?.length || 0), 0);
+        if (totalErrors > 0) {
+          showToast(`Scan finished with ${totalErrors} read error(s) — see Recent Scan History.`);
+        }
+      }
       refreshActiveTab();
     }
     return;
@@ -135,7 +314,7 @@ function updateScanBanner(activeScan) {
   banner.classList.remove('hidden');
   const p = activeScan.progress;
   document.getElementById('scan-banner-title').textContent = p
-    ? `Scanning ${p.scope} folders... (${p.totalFiles} files indexed, ${p.hashedFiles} newly hashed, ${p.reusedFiles} cached)`
+    ? `Scanning ${p.scope} folders... (${p.totalFiles} files indexed, ${p.hashedFiles} newly hashed, ${p.reusedFiles} cached${p.errorCount ? `, ${p.errorCount} errors` : ''})`
     : `Starting ${activeScan.requestedScope} scan...`;
   document.getElementById('scan-banner-detail').textContent = p?.currentPath || '';
 }
@@ -155,6 +334,53 @@ function startScanPolling() {
   }, 600);
 }
 
+function updateCopyBanner(activeCopyJob) {
+  const banner = document.getElementById('copy-banner');
+  const copyBtn = document.getElementById('btn-copy-missing');
+  if (!activeCopyJob || !activeCopyJob.running) {
+    banner.classList.add('hidden');
+    if (copyBtn) {
+      const hasBackup = state.backupReport?.backupAvailability?.some((item) => item.available);
+      const hasMissing = (state.backupReport?.summary?.missingCount || 0) > 0;
+      copyBtn.disabled = Boolean(state.backupReport && (!hasBackup || !hasMissing));
+    }
+    if (state.copyPollTimer) {
+      clearInterval(state.copyPollTimer);
+      state.copyPollTimer = null;
+      const summaryMsg = formatCopyJobSummary(activeCopyJob);
+      if (summaryMsg) {
+        showToast(summaryMsg);
+      }
+      refreshActiveTab();
+    }
+    return;
+  }
+
+  banner.classList.remove('hidden');
+  if (copyBtn) {
+    copyBtn.disabled = true;
+  }
+  const p = activeCopyJob.progress || {};
+  document.getElementById('copy-banner-title').textContent =
+    `Copying missing files to backup... (${p.processed || 0}/${p.total || 0} processed, ${p.copiedCount || 0} copied, ${p.errorCount || 0} errors)`;
+  document.getElementById('copy-banner-detail').textContent = p.currentPath || '';
+}
+
+function startCopyPolling() {
+  if (state.copyPollTimer) {
+    return;
+  }
+  state.copyPollTimer = setInterval(async () => {
+    try {
+      const data = await api('/api/backup/copy-status');
+      updateCopyBanner(data.activeCopyJob);
+    } catch {
+      clearInterval(state.copyPollTimer);
+      state.copyPollTimer = null;
+    }
+  }, 500);
+}
+
 async function triggerScan(scope) {
   try {
     await api('/api/scan', { method: 'POST', body: JSON.stringify({ scope }) });
@@ -168,16 +394,29 @@ async function triggerScan(scope) {
 }
 
 function refreshActiveTab() {
-  loadOverviewBadgesOnly();
+  loadBadgesOnly();
+  if (state.activeTab === 'settings') {
+    return;
+  }
   switchTab(state.activeTab);
 }
 
-async function loadOverviewBadgesOnly() {
+function applyBadges(badges) {
+  document.getElementById('nav-badge-exact').textContent = String(badges.exactGroups ?? 0);
+  document.getElementById('nav-badge-quarantine').textContent = String(badges.quarantineActiveCount ?? 0);
+  document.getElementById('nav-badge-audit').textContent = String(badges.auditTotalCount ?? 0);
+  const backupBadge = document.getElementById('nav-badge-backup');
+  if (!badges.totalSourceFiles) {
+    backupBadge.textContent = '-';
+  } else {
+    backupBadge.textContent = badges.missingBackupCount === 0 ? 'OK' : String(badges.missingBackupCount);
+  }
+}
+
+async function loadBadgesOnly() {
   try {
-    const data = await api('/api/overview');
-    document.getElementById('nav-badge-exact').textContent = data.duplicateSummary.totalGroups;
-    document.getElementById('nav-badge-quarantine').textContent = data.quarantine.activeCount;
-    updateImmichSidebar(data.immich);
+    const badges = await api('/api/badges');
+    applyBadges(badges);
   } catch {}
 }
 
@@ -188,6 +427,12 @@ function updateImmichSidebar(immich) {
   if (immich?.connected && immich?.authValid) {
     dot.classList.add('dot-green');
     label.textContent = `Immich v${immich.version || '?'} connected`;
+  } else if (immich?.connected && immich?.authStatus === 'forbidden') {
+    dot.classList.add('dot-yellow');
+    label.textContent = 'Immich online (API key lacks scopes)';
+  } else if (immich?.connected && immich?.authStatus === 'unauthorized') {
+    dot.classList.add('dot-yellow');
+    label.textContent = 'Immich online (invalid API key)';
   } else if (immich?.connected) {
     dot.classList.add('dot-yellow');
     label.textContent = 'Immich online (set API key)';
@@ -201,48 +446,87 @@ async function loadOverview() {
   try {
     const [overview, cfgRes] = await Promise.all([api('/api/overview'), api('/api/config')]);
     state.config = cfgRes.config;
+    state.meta = cfgRes.meta;
     document.getElementById('open-immich-link').href = state.config.immichUrl || 'http://localhost:2283';
 
-    document.getElementById('nav-badge-exact').textContent = overview.duplicateSummary.totalGroups;
-    document.getElementById('nav-badge-quarantine').textContent = overview.quarantine.activeCount;
+    applyBadges({
+      exactGroups: overview.duplicateSummary.totalGroups,
+      quarantineActiveCount: overview.quarantine.activeCount,
+      missingBackupCount: overview.missingBackupCount,
+      totalSourceFiles: overview.sourceStats.totalFiles,
+      auditTotalCount: overview.auditSummary?.totalCount ?? 0,
+    });
     updateImmichSidebar(overview.immich);
     updateScanBanner(overview.activeScan);
     if (overview.activeScan?.running) {
       startScanPolling();
     }
+    updateCopyBanner(overview.activeCopyJob);
+    if (overview.activeCopyJob?.running) {
+      startCopyPolling();
+    }
+
+    const hasSource = (state.config.sourceFolders || []).length > 0;
+    const hasBackup = (state.config.backupFolders || []).length > 0;
+    document.getElementById('btn-scan-source').disabled = !hasSource;
+    document.getElementById('btn-scan-backup').disabled = !hasBackup;
+    document.getElementById('btn-scan-all').disabled = !hasSource && !hasBackup;
+
+    const onboardingEl = document.getElementById('overview-onboarding');
+    if (!hasSource) {
+      onboardingEl.className = 'status-banner status-info onboarding-banner';
+      onboardingEl.innerHTML = `
+        <div>
+          <strong>Welcome! Add your PC photo folders to get started.</strong>
+          <div class="muted">Configure folders like <code>${escapeHtml(state.meta?.defaultPicturesDir || 'C:\\Users\\You\\Pictures')}</code> and your external backup drive.</div>
+        </div>
+        <div class="inline-controls">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-quick-add-pictures">Add Default Pictures Folder</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-goto="settings">Open Settings</button>
+        </div>
+      `;
+    } else {
+      onboardingEl.className = 'hidden';
+      onboardingEl.innerHTML = '';
+    }
+
+    const recycleNote =
+      overview.quarantine.recycleBinCount > 0
+        ? ` · ${overview.quarantine.recycleBinCount} sent to Windows Recycle Bin`
+        : '';
 
     document.getElementById('overview-kpis').innerHTML = `
       <div class="kpi-card">
         <div class="kpi-label">PC Media Indexed</div>
-        <div class="kpi-value">${overview.sourceStats.totalFiles.toLocaleString()}</div>
-        <div class="kpi-sub">${formatBytes(overview.sourceStats.totalBytes)} · ${overview.sourceStats.imageCount} photos, ${overview.sourceStats.videoCount} videos</div>
+        <div class="kpi-value" id="kpi-pc-media">${Number(overview.sourceStats.totalFiles).toLocaleString()}</div>
+        <div class="kpi-sub">${formatBytes(overview.sourceStats.totalBytes)} · ${Number(overview.sourceStats.imageCount).toLocaleString()} photos, ${Number(overview.sourceStats.videoCount).toLocaleString()} videos</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Exact Duplicate Groups</div>
-        <div class="kpi-value">${overview.duplicateSummary.totalGroups.toLocaleString()}</div>
-        <div class="kpi-sub">${overview.duplicateSummary.totalExtraCopies.toLocaleString()} extra copies · ${formatBytes(overview.duplicateSummary.totalReclaimableBytes)} reclaimable</div>
+        <div class="kpi-value" id="kpi-exact-groups">${Number(overview.duplicateSummary.totalGroups).toLocaleString()}</div>
+        <div class="kpi-sub">${Number(overview.duplicateSummary.totalExtraCopies).toLocaleString()} extra copies · ${formatBytes(overview.duplicateSummary.totalReclaimableBytes)} reclaimable</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">External Backup Indexed</div>
-        <div class="kpi-value">${overview.backupStats.totalFiles.toLocaleString()}</div>
-        <div class="kpi-sub">${formatBytes(overview.backupStats.totalBytes)} · ${overview.backupStats.uniqueHashes.toLocaleString()} unique files</div>
+        <div class="kpi-value" id="kpi-backup-media">${Number(overview.backupStats.totalFiles).toLocaleString()}</div>
+        <div class="kpi-sub">${formatBytes(overview.backupStats.totalBytes)} · ${Number(overview.backupStats.uniqueHashes).toLocaleString()} unique files</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Soft-Deleted Quarantine</div>
-        <div class="kpi-value">${overview.quarantine.activeCount.toLocaleString()}</div>
-        <div class="kpi-sub">${formatBytes(overview.quarantine.activeBytes)} awaiting review or purge</div>
+        <div class="kpi-value" id="kpi-quarantine-active">${Number(overview.quarantine.activeCount).toLocaleString()}</div>
+        <div class="kpi-sub">${formatBytes(overview.quarantine.activeBytes)} awaiting review or purge${escapeHtml(recycleNote)}</div>
       </div>
     `;
 
     const renderFolderRows = (label, list) => {
       if (!list || list.length === 0) {
-        return `<p class="muted">No ${label} configured yet. Open Settings to add folders.</p>`;
+        return `<p class="muted">No ${escapeHtml(label)} configured yet. Open Settings to add folders.</p>`;
       }
       return list
         .map(
           (item) => `
-            <div style="display:flex;justify-content:space-between;align-items:center;padding:7px 0;border-bottom:1px solid var(--border);gap:10px;">
-              <span class="mono" style="word-break:break-all;">${escapeHtml(item.path)}</span>
+            <div class="folder-row">
+              <span class="mono break-all">${escapeHtml(item.path)}</span>
               <span class="pill ${item.available ? 'pill-green' : 'pill-red'}">${item.available ? 'Connected' : escapeHtml(item.reason || 'Unavailable')}</span>
             </div>
           `,
@@ -263,15 +547,28 @@ async function loadOverview() {
         ? immich.libraries
             .map(
               (lib) =>
-                `<div style="padding:6px 0;border-bottom:1px solid var(--border);font-size:13px;"><strong>${escapeHtml(lib.name)}</strong> · ${lib.assetCount} assets <div class="mono muted">${escapeHtml((lib.importPaths || []).join(', '))}</div></div>`,
+                `<div class="immich-lib-row"><strong>${escapeHtml(lib.name)}</strong> · ${escapeHtml(String(Number(lib.assetCount || 0)))} assets <div class="mono muted">${escapeHtml((lib.importPaths || []).join(', '))}</div></div>`,
             )
             .join('')
-        : '<p class="muted">Add your Immich URL and API key in Settings to sync external libraries and load ML visual duplicates.</p>';
+        : immich.authError
+          ? `<p class="muted">${escapeHtml(immich.authError)}</p>`
+          : '<p class="muted">Add your Immich URL and API key in Settings to sync external libraries and load ML visual duplicates.</p>';
+
+    const immichStatusText =
+      immich.connected && immich.authValid
+        ? `Connected · v${escapeHtml(immich.version)}`
+        : immich.connected && immich.authStatus === 'forbidden'
+          ? 'Reachable · API Key Lacks Permissions (403)'
+          : immich.connected && immich.authStatus === 'unauthorized'
+            ? 'Reachable · Invalid API Key (401)'
+            : immich.connected
+              ? 'Reachable · API Key Needed'
+              : 'Not Reachable';
 
     document.getElementById('overview-immich').innerHTML = `
-      <div style="margin-bottom:10px;">
+      <div class="immich-status-head">
         <span class="pill ${immich.connected && immich.authValid ? 'pill-green' : immich.connected ? 'pill-yellow' : 'pill-red'}">
-          ${immich.connected && immich.authValid ? `Connected · v${escapeHtml(immich.version)}` : immich.connected ? 'Reachable · API Key Needed' : 'Not Reachable'}
+          ${immichStatusText}
         </span>
       </div>
       ${librariesHtml}
@@ -292,23 +589,39 @@ async function loadOverview() {
                 <th>Hashed</th>
                 <th>Cached</th>
                 <th>Removed</th>
+                <th>Errors</th>
                 <th>Started</th>
               </tr>
             </thead>
             <tbody>
               ${overview.latestScans
-                .map(
-                  (scan) => `
+                .map((scan) => {
+                  const errCount = Number(scan.errorCount || 0);
+                  const statusClass =
+                    scan.status === 'completed' && errCount === 0
+                      ? 'pill-green'
+                      : scan.status === 'running' || (scan.status === 'completed' && errCount > 0)
+                        ? 'pill-yellow'
+                        : 'pill-red';
+                  const errCell =
+                    errCount > 0 && Array.isArray(scan.errors) && scan.errors.length > 0
+                      ? `<details class="error-details"><summary>${errCount} error(s)</summary><ul class="error-list">${scan.errors
+                          .slice(0, 10)
+                          .map((e) => `<li class="mono break-all">${escapeHtml(e.path)}: ${escapeHtml(e.message)}</li>`)
+                          .join('')}</ul></details>`
+                      : String(errCount);
+                  return `
                 <tr>
                   <td><strong>${escapeHtml(scan.scope)}</strong></td>
-                  <td><span class="pill ${scan.status === 'completed' ? 'pill-green' : scan.status === 'running' ? 'pill-yellow' : 'pill-red'}">${escapeHtml(scan.status)}</span></td>
-                  <td>${scan.totalFiles}</td>
-                  <td>${scan.hashedFiles}</td>
-                  <td>${scan.reusedFiles}</td>
-                  <td>${scan.removedFiles}</td>
+                  <td><span class="pill ${statusClass}">${escapeHtml(scan.status)}</span></td>
+                  <td>${Number(scan.totalFiles || 0).toLocaleString()}</td>
+                  <td>${Number(scan.hashedFiles || 0).toLocaleString()}</td>
+                  <td>${Number(scan.reusedFiles || 0).toLocaleString()}</td>
+                  <td>${Number(scan.removedFiles || 0).toLocaleString()}</td>
+                  <td>${errCell}</td>
                   <td>${escapeHtml(formatDate(scan.startedAt))}</td>
-                </tr>`,
-                )
+                </tr>`;
+                })
                 .join('')}
             </tbody>
           </table>
@@ -320,36 +633,99 @@ async function loadOverview() {
   }
 }
 
-async function loadExactDuplicates() {
+function getBulkExactSelectionStats() {
+  const paths = [];
+  let totalBytes = 0;
+  let emptyKeepGroups = 0;
+  for (const group of state.exactGroups) {
+    const keepSet = state.exactSelections.has(group.sha256)
+      ? state.exactSelections.get(group.sha256)
+      : new Set([group.suggestedKeepPath]);
+    if (keepSet.size === 0) {
+      emptyKeepGroups += 1;
+    }
+    for (const file of group.files) {
+      if (!keepSet.has(file.path)) {
+        paths.push(file.path);
+        totalBytes += Number(file.size || 0);
+      }
+    }
+  }
+  return { paths, totalBytes, emptyKeepGroups };
+}
+
+function updateBulkExactButton() {
+  const btn = document.getElementById('btn-soft-delete-all-suggested');
+  const { paths, totalBytes } = getBulkExactSelectionStats();
+  btn.disabled = paths.length === 0;
+  btn.textContent =
+    paths.length > 0
+      ? `Soft-Delete ${paths.length} Unchecked (${formatBytes(totalBytes)})`
+      : 'Soft-Delete Unchecked Extras';
+}
+
+async function loadExactDuplicates(append = false) {
+  const reqId = ++state.exactRequestSeq;
+  if (!append) {
+    state.exactOffset = 0;
+  }
+
   const params = new URLSearchParams({
     search: document.getElementById('exact-search').value.trim(),
     mediaType: document.getElementById('exact-media-type').value,
     onlyWithPreferred: String(document.getElementById('exact-only-preferred').checked),
     onlyCrossFolder: String(document.getElementById('exact-only-cross').checked),
+    limit: String(state.exactLimit),
+    offset: String(state.exactOffset),
   });
 
   try {
     const data = await api(`/api/duplicates/exact?${params.toString()}`);
-    state.exactGroups = data.groups;
-    state.exactSelections.clear();
-
-    for (const group of data.groups) {
-      const keepSet = new Set([group.suggestedKeepPath]);
-      state.exactSelections.set(group.sha256, keepSet);
+    if (reqId !== state.exactRequestSeq) {
+      return;
     }
 
-    document.getElementById('nav-badge-exact').textContent = data.summary.totalGroups;
+    state.exactSummary = data.summary;
+    if (append) {
+      state.exactGroups = [...state.exactGroups, ...data.groups];
+    } else {
+      state.exactGroups = data.groups;
+      state.exactSelections.clear();
+    }
+
+    for (const group of data.groups) {
+      if (!state.exactSelections.has(group.sha256)) {
+        state.exactSelections.set(group.sha256, new Set([group.suggestedKeepPath]));
+      }
+    }
+
+    document.getElementById('nav-badge-exact').textContent = String(data.summary.totalGroups);
+    const isFiltered = data.summary.filteredGroups !== data.summary.totalGroups;
+    const filteredText = isFiltered
+      ? `${data.summary.filteredGroups} matching (${data.summary.totalGroups} total)`
+      : `${data.summary.totalGroups} total`;
+    const extraCopies = isFiltered ? (data.summary.filteredExtraCopies ?? data.summary.totalExtraCopies) : data.summary.totalExtraCopies;
+    const reclaimable = isFiltered
+      ? (data.summary.filteredReclaimableBytes ?? data.summary.totalReclaimableBytes)
+      : data.summary.totalReclaimableBytes;
     document.getElementById('exact-summary-bar').textContent =
-      `Showing ${data.groups.length} of ${data.summary.totalGroups} exact duplicate groups · ${data.summary.totalExtraCopies} extra copies · ${formatBytes(data.summary.totalReclaimableBytes)} reclaimable`;
+      `Showing ${state.exactGroups.length} of ${filteredText} exact duplicate groups · ${extraCopies} extra copies · ${formatBytes(reclaimable)} reclaimable`;
+
+    const pagination = document.getElementById('exact-pagination');
+    pagination.classList.toggle('hidden', !data.summary.hasMore);
 
     renderExactGroups();
   } catch (error) {
-    showToast(error.message);
+    if (reqId === state.exactRequestSeq) {
+      showToast(error.message);
+    }
   }
 }
 
 function renderExactGroups() {
   const container = document.getElementById('exact-groups-list');
+  updateBulkExactButton();
+
   if (state.exactGroups.length === 0) {
     container.innerHTML =
       '<div class="card empty-state">No exact byte-duplicate groups match the current filters. Run a PC folder scan if you have not yet indexed your files.</div>';
@@ -367,7 +743,7 @@ function renderExactGroups() {
               <strong>${group.count} identical copies</strong>
               <span class="muted"> · ${formatBytes(group.fileSize)} each · ${formatBytes(group.reclaimableBytes)} reclaimable · SHA-256 <code>${escapeHtml(group.sha256.slice(0, 12))}</code></span>
             </div>
-            <button class="btn btn-danger btn-sm btn-resolve-group" data-sha="${escapeHtml(group.sha256)}" ${deleteCount === 0 ? 'disabled' : ''}>
+            <button type="button" class="btn btn-danger btn-sm btn-resolve-group" data-sha="${escapeHtml(group.sha256)}" ${deleteCount === 0 ? 'disabled' : ''}>
               Soft-Delete ${deleteCount} Unchecked
             </button>
           </div>
@@ -376,20 +752,29 @@ function renderExactGroups() {
               .map((file) => {
                 const isKeep = keepSet.has(file.path);
                 const pUrl = previewUrl(file.path);
-                const thumbHtml = file.previewable
-                  ? file.mediaType === 'video'
-                    ? `<video src="${escapeHtml(pUrl)}" muted preload="metadata"></video>`
-                    : `<img src="${escapeHtml(pUrl)}" loading="lazy" alt="${escapeHtml(file.fileName)}" />`
-                  : `<span class="muted">${escapeHtml(file.ext.toUpperCase())}</span>`;
-                return `
-                  <div class="dup-card ${isKeep ? 'state-keep' : 'state-delete'}">
-                    <div class="dup-thumb-wrap" data-preview-url="${escapeHtml(pUrl)}" data-preview-title="${escapeHtml(file.path)}" data-preview-video="${file.mediaType === 'video'}">
-                      ${thumbHtml}
-                      ${file.isPreferred ? `<span class="chip-pref">Preferred #${file.preferredRank}</span>` : ''}
+                const parts = splitFilePath(file.path);
+                const thumbArea = file.previewable
+                  ? `<button type="button" class="dup-thumb-wrap" data-preview-url="${escapeHtml(pUrl)}" data-preview-title="${escapeHtml(file.path)}" data-preview-video="${file.mediaType === 'video'}" aria-label="Preview ${escapeHtml(file.fileName)}">
+                      ${
+                        file.mediaType === 'video'
+                          ? `<video src="${escapeHtml(pUrl)}" muted preload="metadata"></video><span class="chip-video">VIDEO</span>`
+                          : `<img src="${escapeHtml(pUrl)}" loading="lazy" alt="${escapeHtml(file.fileName)}" />`
+                      }
+                      ${file.isPreferred ? `<span class="chip-pref">Preferred #${Number(file.preferredRank)}</span>` : ''}
                       <span class="dup-state-chip ${isKeep ? 'chip-keep' : 'chip-delete'}">${isKeep ? 'KEEP' : 'SOFT DELETE'}</span>
-                    </div>
+                    </button>`
+                  : `<div class="dup-thumb-wrap non-previewable">
+                      <span class="pill pill-blue">${escapeHtml(file.ext.toUpperCase() || 'MEDIA')}</span>
+                      <span class="muted">Browser preview unavailable</span>
+                      ${file.isPreferred ? `<span class="chip-pref">Preferred #${Number(file.preferredRank)}</span>` : ''}
+                      <span class="dup-state-chip ${isKeep ? 'chip-keep' : 'chip-delete'}">${isKeep ? 'KEEP' : 'SOFT DELETE'}</span>
+                    </div>`;
+                return `
+                  <div class="dup-card ${isKeep ? 'state-keep' : 'state-delete'}" data-card-path="${escapeHtml(file.path)}">
+                    ${thumbArea}
                     <div class="dup-card-body">
-                      <div class="dup-path mono">${escapeHtml(file.path)}</div>
+                      <div class="dup-filename">${escapeHtml(parts.name)}</div>
+                      <div class="dup-path mono">${escapeHtml(parts.dir || file.path)}</div>
                       <div class="dup-meta">
                         <span>${formatBytes(file.size)}</span>
                         <span>${escapeHtml(formatDate(file.mtimeMs))}</span>
@@ -401,6 +786,7 @@ function renderExactGroups() {
                         <input type="checkbox" class="exact-keep-toggle" data-sha="${escapeHtml(group.sha256)}" data-path="${escapeHtml(file.path)}" ${isKeep ? 'checked' : ''} />
                         <span>Keep this file</span>
                       </label>
+                      <button type="button" class="btn btn-ghost btn-xs btn-copy-path" data-copy-path="${escapeHtml(file.path)}">Copy Path</button>
                     </div>
                   </div>
                 `;
@@ -413,6 +799,61 @@ function renderExactGroups() {
     .join('');
 }
 
+function updateExactCardStateInPlace(checkbox) {
+  const sha = checkbox.dataset.sha;
+  const group = state.exactGroups.find((g) => g.sha256 === sha);
+  const keepSet = state.exactSelections.get(sha) || new Set();
+  const isKeep = checkbox.checked;
+  const card = checkbox.closest('.dup-card');
+  if (card) {
+    card.classList.toggle('state-keep', isKeep);
+    card.classList.toggle('state-delete', !isKeep);
+    const chip = card.querySelector('.dup-state-chip');
+    if (chip) {
+      chip.className = `dup-state-chip ${isKeep ? 'chip-keep' : 'chip-delete'}`;
+      chip.textContent = isKeep ? 'KEEP' : 'SOFT DELETE';
+    }
+  }
+  const groupEl = checkbox.closest('.dup-group');
+  if (groupEl && group) {
+    const deleteCount = group.files.filter((f) => !keepSet.has(f.path)).length;
+    const btn = groupEl.querySelector('.btn-resolve-group');
+    if (btn) {
+      btn.disabled = deleteCount === 0;
+      btn.textContent = `Soft-Delete ${deleteCount} Unchecked`;
+    }
+  }
+  updateBulkExactButton();
+}
+
+function updateVisualCardStateInPlace(checkbox) {
+  const groupId = checkbox.dataset.groupId;
+  const group = state.visualGroups.find((g) => g.duplicateId === groupId);
+  const keepSet = state.visualSelections.get(groupId) || new Set();
+  const isKeep = checkbox.checked;
+  const card = checkbox.closest('.dup-card');
+  if (card) {
+    card.classList.toggle('state-keep', isKeep);
+    card.classList.toggle('state-delete', !isKeep);
+    const chip = card.querySelector('.dup-state-chip');
+    if (chip) {
+      chip.className = `dup-state-chip ${isKeep ? 'chip-keep' : 'chip-delete'}`;
+      chip.textContent = isKeep ? 'KEEP' : 'SOFT DELETE';
+    }
+  }
+  const groupEl = checkbox.closest('.dup-group');
+  if (groupEl && group) {
+    const softDeletableCount = group.assets.filter(
+      (asset) => !keepSet.has(asset.id) && asset.localPath && !state.visualDeletedPaths.has(asset.localPath),
+    ).length;
+    const btn = groupEl.querySelector('.btn-resolve-visual');
+    if (btn) {
+      btn.disabled = softDeletableCount === 0;
+      btn.textContent = `Soft-Delete ${softDeletableCount} Mapped Local File(s)`;
+    }
+  }
+}
+
 async function performSoftDelete(paths, reason) {
   const result = await api('/api/soft-delete', {
     method: 'POST',
@@ -421,18 +862,27 @@ async function performSoftDelete(paths, reason) {
 
   const count = result.deleted.length;
   const errCount = result.errors.length;
+  const immichNote = result.immichScanTriggered
+    ? ' & triggered Immich scan'
+    : result.immichScanError
+      ? ` (Immich rescan failed: ${result.immichScanError})`
+      : '';
   const msg =
     errCount > 0
-      ? `Soft-deleted ${count} file(s), ${errCount} error(s).`
-      : `Soft-deleted ${count} file(s) to ${result.mode === 'recycle-bin' ? 'Recycle Bin' : 'Quarantine'}${result.immichScanTriggered ? ' & triggered Immich scan' : ''}.`;
+      ? `Soft-deleted ${count} file(s), ${errCount} error(s)${immichNote}${formatErrorDetails(result.errors)}`
+      : `Soft-deleted ${count} file(s) to ${result.mode === 'recycle-bin' ? 'Recycle Bin' : 'Quarantine'}${immichNote}.`;
 
   if (result.mode === 'quarantine' && count > 0) {
     showToast(msg, 'Undo Batch', async () => {
-      await api('/api/quarantine/restore-batch', {
+      const res = await api('/api/quarantine/restore-batch', {
         method: 'POST',
         body: JSON.stringify({ batchId: result.batchId }),
       });
-      showToast('Batch restored to original paths');
+      for (const item of res.restored || []) {
+        state.visualDeletedPaths.delete(item.originalPath);
+      }
+      const errNote = res.errors?.length ? `, ${res.errors.length} error(s)${formatErrorDetails(res.errors)}` : '';
+      showToast(`Restored ${res.restored.length} file(s) to original paths${errNote}`);
       refreshActiveTab();
     });
   } else {
@@ -451,6 +901,7 @@ async function loadVisualDuplicates() {
       return;
     }
     state.visualGroups = data.groups || [];
+    state.visualDeletedPaths.clear();
     state.visualSelections.clear();
     for (const group of state.visualGroups) {
       const keepIds = new Set(group.suggestedKeepAssetIds || []);
@@ -459,7 +910,7 @@ async function loadVisualDuplicates() {
       }
       state.visualSelections.set(group.duplicateId, keepIds);
     }
-    document.getElementById('nav-badge-visual').textContent = state.visualGroups.length;
+    document.getElementById('nav-badge-visual').textContent = String(state.visualGroups.length);
     renderVisualGroups();
   } catch (error) {
     container.innerHTML = `<div class="card empty-state">Could not load visual duplicates from Immich: ${escapeHtml(error.message)}</div>`;
@@ -477,45 +928,82 @@ function renderVisualGroups() {
     .map((group) => {
       const keepSet = state.visualSelections.get(group.duplicateId) || new Set();
       const softDeletablePaths = group.assets
-        .filter((asset) => !keepSet.has(asset.id) && asset.localPath)
+        .filter((asset) => !keepSet.has(asset.id) && asset.localPath && !state.visualDeletedPaths.has(asset.localPath))
         .map((asset) => asset.localPath);
 
       return `
-        <div class="dup-group">
+        <div class="dup-group" data-group-id="${escapeHtml(group.duplicateId)}">
           <div class="dup-group-header">
             <div>
               <strong>${group.assets.length} visually similar assets</strong>
               <span class="muted"> · Group ${escapeHtml(group.duplicateId.slice(0, 8))}</span>
             </div>
-            <button class="btn btn-danger btn-sm btn-resolve-visual" data-group-id="${escapeHtml(group.duplicateId)}" ${softDeletablePaths.length === 0 ? 'disabled' : ''}>
+            <button type="button" class="btn btn-danger btn-sm btn-resolve-visual" data-group-id="${escapeHtml(group.duplicateId)}" ${softDeletablePaths.length === 0 ? 'disabled' : ''}>
               Soft-Delete ${softDeletablePaths.length} Mapped Local File(s)
             </button>
           </div>
           <div class="dup-cards-grid">
             ${group.assets
               .map((asset) => {
+                const isDeleted = Boolean(asset.localPath && state.visualDeletedPaths.has(asset.localPath));
                 const isKeep = keepSet.has(asset.id);
                 const thumbUrl = `/api/immich/thumbnail/${encodeURIComponent(asset.id)}`;
-                const dims = asset.width && asset.height ? `${asset.width}×${asset.height}` : '-';
+                const isVideoAsset = String(asset.type || '').toUpperCase() === 'VIDEO';
+                const lightboxUrl =
+                  asset.localPath && asset.localPreviewable
+                    ? previewUrl(asset.localPath)
+                    : `/api/immich/thumbnail/${encodeURIComponent(asset.id)}?size=preview`;
+                const lightboxIsVideo = Boolean(asset.localPath && asset.localPreviewable && isVideoAsset);
+                const widthNum = Number(asset.width);
+                const heightNum = Number(asset.height);
+                const dims =
+                  Number.isFinite(widthNum) && widthNum > 0 && Number.isFinite(heightNum) && heightNum > 0
+                    ? `${widthNum}×${heightNum}`
+                    : '-';
+                const camera = [asset.make, asset.model].filter(Boolean).join(' ');
+                const displayPath = asset.localPath || asset.originalPath || '';
+                const parts = splitFilePath(displayPath);
+                const cardStateClass = isDeleted ? 'state-deleted' : isKeep ? 'state-keep' : 'state-delete';
+                const chipClass = isDeleted ? 'chip-deleted' : isKeep ? 'chip-keep' : 'chip-delete';
+                const chipText = isDeleted ? 'SOFT-DELETED' : isKeep ? 'KEEP' : 'SOFT DELETE';
+
                 return `
-                  <div class="dup-card ${isKeep ? 'state-keep' : 'state-delete'}">
-                    <div class="dup-thumb-wrap" data-preview-url="${escapeHtml(thumbUrl)}" data-preview-title="${escapeHtml(asset.localPath || asset.originalPath)}" data-preview-video="false">
+                  <div class="dup-card ${cardStateClass}">
+                    <button type="button" class="dup-thumb-wrap" data-preview-url="${escapeHtml(lightboxUrl)}" data-preview-title="${escapeHtml(displayPath)}" data-preview-video="${lightboxIsVideo}" aria-label="Preview ${escapeHtml(asset.originalFileName)}">
                       <img src="${escapeHtml(thumbUrl)}" loading="lazy" alt="${escapeHtml(asset.originalFileName)}" />
-                      <span class="dup-state-chip ${isKeep ? 'chip-keep' : 'chip-delete'}">${isKeep ? 'KEEP' : 'SOFT DELETE'}</span>
-                    </div>
+                      ${asset.isPreferred ? '<span class="chip-pref">Preferred Folder</span>' : ''}
+                      ${asset.isFavorite ? '<span class="chip-fav">★ Favorite</span>' : ''}
+                      ${isVideoAsset ? '<span class="chip-video">VIDEO</span>' : ''}
+                      <span class="dup-state-chip ${chipClass}">${chipText}</span>
+                    </button>
                     <div class="dup-card-body">
-                      <div class="dup-path mono">${escapeHtml(asset.localPath || asset.originalPath)}</div>
-                      ${asset.localPath ? '<span class="pill pill-green">Mapped to Windows</span>' : '<span class="pill pill-yellow">Unmapped path — add mapping in Settings</span>'}
+                      <div class="dup-filename">${escapeHtml(parts.name || asset.originalFileName)}</div>
+                      <div class="dup-path mono">${escapeHtml(parts.dir || displayPath)}</div>
+                      <div class="dup-pills">
+                        ${
+                          isDeleted
+                            ? '<span class="pill pill-yellow">Soft-deleted — awaiting Immich rescan</span>'
+                            : asset.localPath
+                              ? '<span class="pill pill-green">Mapped to Windows</span>'
+                              : '<span class="pill pill-yellow">Unmapped path — add mapping in Settings</span>'
+                        }
+                        ${camera ? `<span class="pill pill-blue">${escapeHtml(camera)}</span>` : ''}
+                      </div>
                       <div class="dup-meta">
-                        <span>${formatBytes(asset.fileSizeInByte)} · ${dims}</span>
+                        <span>${formatBytes(asset.fileSizeInByte)} · ${escapeHtml(dims)}</span>
                         <span>${escapeHtml(formatDate(asset.localDateTime))}</span>
                       </div>
                     </div>
                     <div class="dup-card-footer">
                       <label class="checkbox-label">
-                        <input type="checkbox" class="visual-keep-toggle" data-group-id="${escapeHtml(group.duplicateId)}" data-asset-id="${escapeHtml(asset.id)}" ${isKeep ? 'checked' : ''} />
+                        <input type="checkbox" class="visual-keep-toggle" data-group-id="${escapeHtml(group.duplicateId)}" data-asset-id="${escapeHtml(asset.id)}" ${isKeep ? 'checked' : ''} ${isDeleted ? 'disabled' : ''} />
                         <span>Keep this asset</span>
                       </label>
+                      ${
+                        asset.localPath
+                          ? `<button type="button" class="btn btn-ghost btn-xs btn-copy-path" data-copy-path="${escapeHtml(asset.localPath)}">Copy Path</button>`
+                          : ''
+                      }
                     </div>
                   </div>
                 `;
@@ -528,30 +1016,76 @@ function renderVisualGroups() {
     .join('');
 }
 
-async function loadBackupValidation() {
+async function loadBackupValidation(mode = 'reset') {
+  if (mode === 'reset') {
+    state.backupMissingOffset = 0;
+    state.backupRelocatedOffset = 0;
+    state.backupUncheckedMissing.clear();
+  }
   try {
-    const report = await api('/api/backup/validate');
+    const params = new URLSearchParams({
+      limit: String(state.backupLimit),
+      missingOffset: String(state.backupMissingOffset),
+      relocatedOffset: String(state.backupRelocatedOffset),
+    });
+    const report = await api(`/api/backup/validate?${params.toString()}`);
     state.backupReport = report;
+    if (mode === 'append-missing') {
+      state.backupMissingItems = [...state.backupMissingItems, ...report.missingFromBackup];
+    } else if (mode === 'append-relocated') {
+      state.backupRelocatedItems = [...state.backupRelocatedItems, ...report.backedUpRelocated];
+    } else {
+      state.backupMissingItems = [...report.missingFromBackup];
+      state.backupRelocatedItems = [...report.backedUpRelocated];
+    }
+
     const s = report.summary;
-    document.getElementById('nav-badge-backup').textContent = s.missingCount === 0 ? 'OK' : String(s.missingCount);
+    const backupBadge = document.getElementById('nav-badge-backup');
+    if (s.totalSourceFiles === 0) {
+      backupBadge.textContent = '-';
+    } else {
+      backupBadge.textContent = s.missingCount === 0 ? 'OK' : String(s.missingCount);
+    }
 
     const backupDisconnected =
       report.backupAvailability.length === 0 || report.backupAvailability.every((item) => !item.available);
 
     const banner = document.getElementById('backup-status-banner');
-    if (backupDisconnected) {
+    if (s.totalSourceFiles === 0) {
+      banner.innerHTML =
+        '<div class="status-banner status-info"><strong>No PC files indexed yet.</strong> Configure your PC folders in Settings and run a scan to validate backup coverage.</div>';
+    } else if (backupDisconnected) {
       banner.innerHTML =
         '<div class="status-banner status-warn"><strong>External backup drive not connected (or not configured).</strong> Showing results from last cached scan. Plug in your drive and click <strong>Scan &amp; Validate</strong>.</div>';
-    } else if (s.missingCount === 0 && s.totalSourceFiles > 0) {
+    } else if (s.missingCount === 0) {
       banner.innerHTML = `<div class="status-banner status-ok"><strong>Backup Verified (100% covered):</strong> Every single file on your PC (${s.totalSourceFiles.toLocaleString()} files) exists on your external backup drive (${s.exactMatchCount.toLocaleString()} exact path matches, ${s.relocatedMatchCount.toLocaleString()} relocated matches, plus ${s.backupOnlyCount.toLocaleString()} backup-only historical files).</div>`;
     } else {
       banner.innerHTML = `<div class="status-banner status-err"><strong>${s.missingCount.toLocaleString()} PC file(s) (${formatBytes(s.missingBytes)}) are NOT found anywhere on your external backup drive.</strong></div>`;
     }
 
+    const rootSelect = document.getElementById('backup-target-root');
+    const availableBackups = report.backupAvailability.filter((item) => item.available);
+    if (availableBackups.length > 1) {
+      rootSelect.innerHTML = availableBackups
+        .map((item) => `<option value="${escapeHtml(item.path)}">${escapeHtml(item.path)}</option>`)
+        .join('');
+      rootSelect.classList.remove('hidden');
+    } else {
+      rootSelect.innerHTML = '';
+      rootSelect.classList.add('hidden');
+    }
+
+    const copyBtn = document.getElementById('btn-copy-missing');
+    if (copyBtn && !state.copyPollTimer) {
+      copyBtn.disabled = availableBackups.length === 0 || s.missingCount === 0;
+    }
+
+    const coverageText = s.coveragePercent === null || s.coveragePercent === undefined ? '—' : `${s.coveragePercent}%`;
+
     document.getElementById('backup-kpis').innerHTML = `
       <div class="kpi-card">
         <div class="kpi-label">PC Coverage</div>
-        <div class="kpi-value">${s.coveragePercent}%</div>
+        <div class="kpi-value">${coverageText}</div>
         <div class="kpi-sub">${s.totalSourceFiles.toLocaleString()} PC files checked</div>
       </div>
       <div class="kpi-card">
@@ -571,16 +1105,28 @@ async function loadBackupValidation() {
       </div>
     `;
 
+    const missingNotice = document.getElementById('backup-missing-notice');
+    if (s.missingCount > state.backupMissingItems.length) {
+      missingNotice.textContent = `Showing ${state.backupMissingItems.length} of ${s.missingCount.toLocaleString()} missing files. Load more or export CSV for the full list.`;
+      missingNotice.classList.remove('hidden');
+    } else {
+      missingNotice.classList.add('hidden');
+    }
+    document.getElementById('backup-missing-pagination').classList.toggle('hidden', !s.hasMoreMissing);
+
     const missingContainer = document.getElementById('backup-missing-list');
-    if (report.missingFromBackup.length === 0) {
+    if (s.totalSourceFiles === 0) {
+      missingContainer.innerHTML = '<div class="empty-state">No PC media files have been scanned yet.</div>';
+    } else if (state.backupMissingItems.length === 0) {
       missingContainer.innerHTML = '<div class="empty-state">Zero missing files! Your external backup covers all indexed PC files.</div>';
     } else {
+      const allChecked = state.backupMissingItems.every((file) => !state.backupUncheckedMissing.has(file.path));
       missingContainer.innerHTML = `
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th><input type="checkbox" id="missing-select-all" checked /></th>
+                <th><input type="checkbox" id="missing-select-all" aria-label="Select all missing files" ${allChecked ? 'checked' : ''} /></th>
                 <th>Preview</th>
                 <th>PC File Path</th>
                 <th>Size</th>
@@ -588,17 +1134,20 @@ async function loadBackupValidation() {
               </tr>
             </thead>
             <tbody>
-              ${report.missingFromBackup
+              ${state.backupMissingItems
                 .map((file) => {
+                  const isChecked = !state.backupUncheckedMissing.has(file.path);
                   const pUrl = previewUrl(file.path);
-                  const previewCell = file.previewable && file.mediaType === 'image'
-                    ? `<img class="thumb-mini" src="${escapeHtml(pUrl)}" loading="lazy" data-preview-url="${escapeHtml(pUrl)}" data-preview-title="${escapeHtml(file.path)}" data-preview-video="false" />`
+                  const previewCell = file.previewable
+                    ? file.mediaType === 'video'
+                      ? `<button type="button" class="thumb-btn" data-preview-url="${escapeHtml(pUrl)}" data-preview-title="${escapeHtml(file.path)}" data-preview-video="true" aria-label="Preview video ${escapeHtml(file.fileName)}"><span class="thumb-video-mini">▶ VID</span></button>`
+                      : `<button type="button" class="thumb-btn" data-preview-url="${escapeHtml(pUrl)}" data-preview-title="${escapeHtml(file.path)}" data-preview-video="false" aria-label="Preview ${escapeHtml(file.fileName)}"><img class="thumb-mini" src="${escapeHtml(pUrl)}" loading="lazy" alt="${escapeHtml(file.fileName)}" /></button>`
                     : `<span class="muted">${escapeHtml(file.ext)}</span>`;
                   return `
                     <tr>
-                      <td><input type="checkbox" class="missing-file-cb" value="${escapeHtml(file.path)}" checked /></td>
+                      <td><input type="checkbox" class="missing-file-cb" value="${escapeHtml(file.path)}" data-size="${Number(file.size || 0)}" aria-label="Select ${escapeHtml(file.fileName)}" ${isChecked ? 'checked' : ''} /></td>
                       <td>${previewCell}</td>
-                      <td class="mono" style="word-break:break-all;">${escapeHtml(file.path)}</td>
+                      <td class="mono break-all">${escapeHtml(file.path)}</td>
                       <td>${formatBytes(file.size)}</td>
                       <td>${escapeHtml(formatDate(file.mtimeMs))}</td>
                     </tr>
@@ -611,8 +1160,17 @@ async function loadBackupValidation() {
       `;
     }
 
+    const relocatedNotice = document.getElementById('backup-relocated-notice');
+    if (s.relocatedMatchCount > state.backupRelocatedItems.length) {
+      relocatedNotice.textContent = `Showing ${state.backupRelocatedItems.length} of ${s.relocatedMatchCount.toLocaleString()} relocated matches.`;
+      relocatedNotice.classList.remove('hidden');
+    } else {
+      relocatedNotice.classList.add('hidden');
+    }
+    document.getElementById('backup-relocated-pagination').classList.toggle('hidden', !s.hasMoreRelocated);
+
     const relocatedContainer = document.getElementById('backup-relocated-list');
-    if (report.backedUpRelocated.length === 0) {
+    if (state.backupRelocatedItems.length === 0) {
       relocatedContainer.innerHTML = '<div class="empty-state">No relocated matches found.</div>';
     } else {
       relocatedContainer.innerHTML = `
@@ -626,12 +1184,12 @@ async function loadBackupValidation() {
               </tr>
             </thead>
             <tbody>
-              ${report.backedUpRelocated
+              ${state.backupRelocatedItems
                 .map(
                   (item) => `
                 <tr>
-                  <td class="mono" style="word-break:break-all;">${escapeHtml(item.sourcePath)}</td>
-                  <td class="mono" style="word-break:break-all;">${item.backupPaths.map((p) => escapeHtml(p)).join('<br/>')}</td>
+                  <td class="mono break-all">${escapeHtml(item.sourcePath)}</td>
+                  <td class="mono break-all">${item.backupPaths.map((p) => escapeHtml(p)).join('<br/>')}</td>
                   <td>${formatBytes(item.size)}</td>
                 </tr>`,
                 )
@@ -662,7 +1220,7 @@ async function loadBackupValidation() {
                   (row) => `
                 <tr>
                   <td class="mono">${escapeHtml(row.folder)}</td>
-                  <td>${row.count.toLocaleString()}</td>
+                  <td>${Number(row.count).toLocaleString()}</td>
                   <td>${formatBytes(row.bytes)}</td>
                 </tr>`,
                 )
@@ -677,76 +1235,257 @@ async function loadBackupValidation() {
   }
 }
 
+function renderQuarantineTable() {
+  const container = document.getElementById('quarantine-list');
+  const filter = document.getElementById('quarantine-search').value.trim().toLowerCase();
+  const entries = filter
+    ? state.quarantineEntries.filter(
+        (e) =>
+          String(e.originalPath || '').toLowerCase().includes(filter) ||
+          String(e.reason || '').toLowerCase().includes(filter) ||
+          String(e.batchId || '').toLowerCase().includes(filter),
+      )
+    : state.quarantineEntries;
+
+  const purgeAllBtn = document.getElementById('btn-purge-all');
+  purgeAllBtn.disabled = state.quarantineStats.activeCount === 0;
+  purgeAllBtn.textContent =
+    state.quarantineStats.activeCount > 0
+      ? `Permanently Purge Active (${state.quarantineStats.activeCount})`
+      : 'Permanently Purge Active';
+
+  if (entries.length === 0) {
+    container.innerHTML = filter
+      ? '<div class="card empty-state">No quarantined entries match your filter.</div>'
+      : '<div class="card empty-state">Quarantine is empty. Soft-deleted duplicates will appear here with 1-click Restore.</div>';
+    return;
+  }
+
+  const totalActiveByBatch = new Map();
+  for (const item of state.quarantineEntries) {
+    if (!item.restoredAt && !item.purgedAt && item.mode === 'quarantine') {
+      totalActiveByBatch.set(item.batchId, (totalActiveByBatch.get(item.batchId) || 0) + 1);
+    }
+  }
+  const visibleBatchIds = new Set(
+    entries
+      .filter((item) => !item.restoredAt && !item.purgedAt && item.mode === 'quarantine')
+      .map((item) => item.batchId),
+  );
+
+  const batchBarHtml = [...visibleBatchIds]
+    .map((batchId) => {
+      const totalCount = totalActiveByBatch.get(batchId) || 0;
+      const suffix = filter ? ' total files' : ' files';
+      return `<button type="button" class="btn btn-secondary btn-sm btn-restore-batch" data-batch-id="${escapeHtml(batchId)}">Undo Batch ${escapeHtml(batchId.slice(0, 15))} (${totalCount}${suffix})</button>`;
+    })
+    .join(' ');
+
+  container.innerHTML = `
+    ${batchBarHtml ? `<div class="card"><div class="inline-controls">${batchBarHtml}</div></div>` : ''}
+    <div class="card table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Preview</th>
+            <th>Original Path</th>
+            <th>Status</th>
+            <th>Reason</th>
+            <th>Size</th>
+            <th>Deleted At</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${entries
+            .map((entry) => {
+              const isClosed = Boolean(entry.restoredAt || entry.purgedAt);
+              const statusBadge = entry.restoredAt
+                ? '<span class="pill pill-green">Restored</span>'
+                : entry.purgedAt
+                  ? '<span class="pill pill-red">Purged</span>'
+                  : entry.mode === 'recycle-bin'
+                    ? '<span class="pill pill-blue">Windows Recycle Bin</span>'
+                    : '<span class="pill pill-yellow">Quarantined</span>';
+              const canPreview = !isClosed && entry.mode === 'quarantine' && entry.quarantinePath && entry.previewable;
+              const qUrl = canPreview ? previewUrl(entry.quarantinePath) : '';
+              const previewCell = canPreview
+                ? entry.mediaType === 'video'
+                  ? `<button type="button" class="thumb-btn" data-preview-url="${escapeHtml(qUrl)}" data-preview-title="${escapeHtml(entry.originalPath)}" data-preview-video="true" aria-label="Preview video"><span class="thumb-video-mini">▶ VID</span></button>`
+                  : `<button type="button" class="thumb-btn" data-preview-url="${escapeHtml(qUrl)}" data-preview-title="${escapeHtml(entry.originalPath)}" data-preview-video="false" aria-label="Preview quarantined image"><img class="thumb-mini" src="${escapeHtml(qUrl)}" loading="lazy" alt="Quarantined preview" /></button>`
+                : '<span class="muted">-</span>';
+              const actionsCell =
+                !isClosed && entry.mode === 'quarantine'
+                  ? `<div class="inline-controls">
+                       <button type="button" class="btn btn-success btn-sm btn-restore-one" data-id="${escapeHtml(entry.id)}">Restore</button>
+                       <button type="button" class="btn btn-danger btn-sm btn-purge-one" data-id="${escapeHtml(entry.id)}" data-path="${escapeHtml(entry.originalPath)}" data-size="${Number(entry.size || 0)}">Purge</button>
+                     </div>`
+                  : entry.mode === 'recycle-bin'
+                    ? '<span class="muted">Manage in Windows Recycle Bin</span>'
+                    : '-';
+              return `
+                <tr>
+                  <td>${previewCell}</td>
+                  <td class="mono break-all">${escapeHtml(entry.originalPath)}</td>
+                  <td>${statusBadge}</td>
+                  <td>${escapeHtml(entry.reason)}</td>
+                  <td>${formatBytes(entry.size)}</td>
+                  <td>${escapeHtml(formatDate(entry.deletedAt))}</td>
+                  <td>${actionsCell}</td>
+                </tr>
+              `;
+            })
+            .join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
 async function loadQuarantine() {
   const includeHistory = document.getElementById('quarantine-show-history').checked;
-  const container = document.getElementById('quarantine-list');
   try {
     const data = await api(`/api/quarantine?includeHistory=${includeHistory}`);
-    const entries = data.entries || [];
-    const activeCount = entries.filter((e) => !e.restoredAt && !e.purgedAt).length;
-    if (!includeHistory) {
-      document.getElementById('nav-badge-quarantine').textContent = activeCount;
-    }
+    state.quarantineEntries = data.entries || [];
+    state.quarantineStats = data.stats || { activeCount: 0, activeBytes: 0, recycleBinCount: 0 };
+    state.quarantineDir = data.quarantineDir || '';
+    document.getElementById('quarantine-dir-label').textContent = state.quarantineDir
+      ? `Quarantine directory: ${state.quarantineDir}`
+      : '';
+    document.getElementById('nav-badge-quarantine').textContent = String(state.quarantineStats.activeCount);
+    renderQuarantineTable();
+  } catch (error) {
+    showToast(error.message);
+  }
+}
 
-    if (entries.length === 0) {
-      container.innerHTML = '<div class="card empty-state">Quarantine is empty. Soft-deleted duplicates will appear here with 1-click Restore.</div>';
+function updateAuditExportLinks() {
+  const action = document.getElementById('audit-action-filter').value;
+  const status = document.getElementById('audit-status-filter').value;
+  const search = document.getElementById('audit-search').value.trim();
+  const baseParams = new URLSearchParams({ action, status, search });
+  document.getElementById('btn-export-audit-csv').href = `/api/audit-logs/export?format=csv&${baseParams.toString()}`;
+  document.getElementById('btn-export-audit-json').href = `/api/audit-logs/export?format=json&${baseParams.toString()}`;
+  document.getElementById('btn-export-audit-jsonl').href = `/api/audit-logs/export?format=jsonl&${baseParams.toString()}`;
+}
+
+async function loadAuditLogs(append = false) {
+  const reqId = ++state.auditRequestSeq;
+  if (!append) {
+    state.auditOffset = 0;
+  }
+  updateAuditExportLinks();
+
+  const actionFilter = document.getElementById('audit-action-filter').value;
+  const statusFilter = document.getElementById('audit-status-filter').value;
+  const searchFilter = document.getElementById('audit-search').value.trim();
+
+  const params = new URLSearchParams({
+    action: actionFilter,
+    status: statusFilter,
+    search: searchFilter,
+    limit: String(state.auditLimit),
+    offset: String(state.auditOffset),
+  });
+
+  try {
+    const data = await api(`/api/audit-logs?${params.toString()}`);
+    if (reqId !== state.auditRequestSeq) {
       return;
     }
 
-    const batchCounts = new Map();
-    for (const item of entries) {
-      if (!item.restoredAt && !item.purgedAt && item.mode === 'quarantine') {
-        batchCounts.set(item.batchId, (batchCounts.get(item.batchId) || 0) + 1);
-      }
+    if (append) {
+      state.auditEntries = [...state.auditEntries, ...(data.entries || [])];
+    } else {
+      state.auditEntries = data.entries || [];
     }
 
-    const batchBarHtml = [...batchCounts.entries()]
-      .map(
-        ([batchId, count]) =>
-          `<button class="btn btn-secondary btn-sm btn-restore-batch" data-batch-id="${escapeHtml(batchId)}">Undo Batch ${escapeHtml(batchId.slice(0, 19))} (${count} files)</button>`,
-      )
-      .join(' ');
+    const s = data.summary || {};
+    document.getElementById('nav-badge-audit').textContent = String(s.totalCount ?? 0);
+    document.getElementById('audit-log-path-label').textContent = data.logFilePath
+      ? `Append-only log file: ${data.logFilePath}`
+      : '';
+
+    const skippedKpiNote = Number(s.skippedCount || 0) > 0 ? ` · ${Number(s.skippedCount).toLocaleString()} skipped` : '';
+    document.getElementById('audit-kpis').innerHTML = `
+      <div class="kpi-card">
+        <div class="kpi-label">Total Image Events</div>
+        <div class="kpi-value">${Number(s.totalCount || 0).toLocaleString()}</div>
+        <div class="kpi-sub">${Number(s.successCount || 0).toLocaleString()} succeeded${skippedKpiNote} · ${Number(s.errorCount || 0).toLocaleString()} errors</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Soft-Deleted</div>
+        <div class="kpi-value">${Number(s.softDeleteCount || 0).toLocaleString()}</div>
+        <div class="kpi-sub">Moved to Quarantine or Recycle Bin</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Restored / Purged</div>
+        <div class="kpi-value">${Number(s.restoreCount || 0).toLocaleString()} / ${Number(s.purgeCount || 0).toLocaleString()}</div>
+        <div class="kpi-sub">Restored back vs permanently purged</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Backed Up Copies</div>
+        <div class="kpi-value">${Number(s.backupCopyCount || 0).toLocaleString()}</div>
+        <div class="kpi-sub">${Number(s.skippedCount || 0).toLocaleString()} already present skipped</div>
+      </div>
+    `;
+
+    document.getElementById('audit-summary-bar').textContent =
+      `Showing ${state.auditEntries.length} of ${Number(data.totalCount || 0).toLocaleString()} matching audit log entries`;
+    document.getElementById('audit-pagination').classList.toggle('hidden', !data.hasMore);
+
+    const container = document.getElementById('audit-list');
+    if (state.auditEntries.length === 0) {
+      const hasActiveFilters = actionFilter !== 'all' || statusFilter !== 'all' || searchFilter !== '';
+      container.innerHTML =
+        hasActiveFilters && Number(s.totalCount || 0) > 0
+          ? '<div class="card empty-state">No audit log entries match your current filters.</div>'
+          : '<div class="card empty-state">No image change audit entries recorded yet. Soft-deletes, restores, purges, and backup copies will be logged here automatically.</div>';
+      return;
+    }
 
     container.innerHTML = `
-      ${batchBarHtml ? `<div class="card"><div class="inline-controls">${batchBarHtml}</div></div>` : ''}
       <div class="card table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Original Path</th>
+              <th>Timestamp</th>
+              <th>Action</th>
               <th>Status</th>
-              <th>Reason</th>
+              <th>Source Path</th>
+              <th>Destination Path</th>
               <th>Size</th>
-              <th>Deleted At</th>
-              <th>Actions</th>
+              <th>Details</th>
             </tr>
           </thead>
           <tbody>
-            ${entries
+            ${state.auditEntries
               .map((entry) => {
-                const isClosed = Boolean(entry.restoredAt || entry.purgedAt);
-                const statusBadge = entry.restoredAt
-                  ? '<span class="pill pill-green">Restored</span>'
-                  : entry.purgedAt
-                    ? '<span class="pill pill-red">Purged</span>'
-                    : entry.mode === 'recycle-bin'
-                      ? '<span class="pill pill-yellow">Recycle Bin</span>'
-                      : '<span class="pill pill-yellow">Quarantined</span>';
+                const statusPill =
+                  entry.status === 'success'
+                    ? '<span class="pill pill-green">success</span>'
+                    : entry.status === 'skipped'
+                      ? '<span class="pill pill-yellow">skipped</span>'
+                      : '<span class="pill pill-red">error</span>';
+                const actionLabel = entry.action.replaceAll('_', ' ');
+                const details = [
+                  entry.mode ? `mode: ${entry.mode}` : '',
+                  entry.batchId ? `batch: ${entry.batchId}` : '',
+                  entry.reason ? `reason: ${entry.reason}` : '',
+                  entry.sha256 ? `sha256: ${entry.sha256.slice(0, 12)}` : '',
+                  entry.errorMessage ? `error: ${entry.errorMessage}` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ');
                 return `
                   <tr>
-                    <td class="mono" style="word-break:break-all;">${escapeHtml(entry.originalPath)}</td>
-                    <td>${statusBadge}</td>
-                    <td>${escapeHtml(entry.reason)}</td>
+                    <td>${escapeHtml(formatDate(entry.timestamp))}</td>
+                    <td><span class="pill pill-blue">${escapeHtml(actionLabel)}</span></td>
+                    <td>${statusPill}</td>
+                    <td class="mono break-all">${escapeHtml(entry.sourcePath || '-')}</td>
+                    <td class="mono break-all">${escapeHtml(entry.destinationPath || '-')}</td>
                     <td>${formatBytes(entry.size)}</td>
-                    <td>${escapeHtml(formatDate(entry.deletedAt))}</td>
-                    <td>
-                      ${
-                        !isClosed && entry.mode === 'quarantine'
-                          ? `<button class="btn btn-success btn-sm btn-restore-one" data-id="${escapeHtml(entry.id)}">Restore</button>
-                             <button class="btn btn-danger btn-sm btn-purge-one" data-id="${escapeHtml(entry.id)}">Purge</button>`
-                          : '-'
-                      }
-                    </td>
+                    <td class="muted break-all">${escapeHtml(details || '-')}</td>
                   </tr>
                 `;
               })
@@ -756,23 +1495,81 @@ async function loadQuarantine() {
       </div>
     `;
   } catch (error) {
-    showToast(error.message);
+    if (reqId === state.auditRequestSeq) {
+      showToast(error.message);
+    }
   }
 }
 
+function renderSettingsFeedback(errors = [], warnings = []) {
+  const el = document.getElementById('settings-feedback');
+  if (errors.length === 0 && warnings.length === 0) {
+    el.className = 'hidden';
+    el.innerHTML = '';
+    return;
+  }
+  const parts = [];
+  if (errors.length > 0) {
+    parts.push(
+      `<div class="status-banner status-err"><strong>Could not save settings:</strong><ul class="error-list">${errors
+        .map((e) => `<li>${escapeHtml(e)}</li>`)
+        .join('')}</ul></div>`,
+    );
+  }
+  if (warnings.length > 0) {
+    parts.push(
+      `<div class="status-banner status-warn"><strong>Folder Warnings:</strong><ul class="error-list">${warnings
+        .map((w) => `<li>${escapeHtml(w)}</li>`)
+        .join('')}</ul></div>`,
+    );
+  }
+  el.className = '';
+  el.innerHTML = parts.join('');
+}
+
 async function loadSettings() {
+  renderSettingsFeedback([], []);
+  const testResultEl = document.getElementById('immich-test-result');
+  testResultEl.className = 'hidden';
+  testResultEl.textContent = '';
   try {
     const data = await api('/api/config');
     state.config = data.config;
+    state.meta = data.meta;
     const c = data.config;
+    document.getElementById('settings-data-dir').textContent = state.meta?.dataDir
+      ? `Config & SQLite data directory: ${state.meta.dataDir}`
+      : '';
     document.getElementById('cfg-source-folders').value = (c.sourceFolders || []).join('\n');
     document.getElementById('cfg-preferred-folders').value = (c.preferredFolders || []).join('\n');
     document.getElementById('cfg-backup-folders').value = (c.backupFolders || []).join('\n');
+
+    const recycleOpt = document.getElementById('opt-recycle-bin');
+    if (state.meta?.platform && state.meta.platform !== 'win32') {
+      recycleOpt.disabled = true;
+      recycleOpt.textContent = 'Windows Recycle Bin (Unavailable on this OS)';
+    } else {
+      recycleOpt.disabled = false;
+      recycleOpt.textContent = 'Windows Recycle Bin (Windows only)';
+    }
+
     document.getElementById('cfg-soft-delete-mode').value = c.softDeleteMode || 'quarantine';
     document.getElementById('cfg-quarantine-dir').value = c.quarantineDir || '';
     document.getElementById('cfg-exclude-dirs').value = (c.excludeDirNames || []).join('\n');
     document.getElementById('cfg-immich-url').value = c.immichUrl || 'http://localhost:2283';
-    document.getElementById('cfg-immich-key').value = c.immichApiKey || '';
+    document.getElementById('cfg-immich-key').value = '';
+    document.getElementById('cfg-clear-immich-key').checked = false;
+
+    const keyStatus = document.getElementById('cfg-immich-key-status');
+    const clearWrap = document.getElementById('cfg-clear-key-wrap');
+    if (c.hasImmichApiKey) {
+      keyStatus.textContent = 'API key is saved locally — leave blank to keep current key.';
+      clearWrap.classList.remove('hidden');
+    } else {
+      keyStatus.textContent = 'No API key saved yet.';
+      clearWrap.classList.add('hidden');
+    }
+
     document.getElementById('cfg-auto-scan-immich').checked = c.autoScanImmichAfterDelete !== false;
     document.getElementById('cfg-path-mappings').value = (c.pathMappings || [])
       .map((m) => `${m.containerPrefix} => ${m.localPrefix}`)
@@ -789,16 +1586,28 @@ function parseLines(text) {
     .filter(Boolean);
 }
 
-function parseMappings(text) {
-  return parseLines(text)
-    .map((line) => {
-      const [left, right] = line.split('=>').map((part) => part.trim());
-      return left && right ? { containerPrefix: left, localPrefix: right } : null;
-    })
-    .filter(Boolean);
+function parseMappingsStrict(text) {
+  const valid = [];
+  const invalid = [];
+  for (const line of parseLines(text)) {
+    const parts = line.split('=>');
+    if (parts.length !== 2) {
+      invalid.push(line);
+      continue;
+    }
+    const left = parts[0].trim();
+    const right = parts[1].trim();
+    if (!left || !right) {
+      invalid.push(line);
+      continue;
+    }
+    valid.push({ containerPrefix: left, localPrefix: right });
+  }
+  return { valid, invalid };
 }
 
 async function saveSettings() {
+  const parsedMappings = parseMappingsStrict(document.getElementById('cfg-path-mappings').value);
   const payload = {
     sourceFolders: parseLines(document.getElementById('cfg-source-folders').value),
     preferredFolders: parseLines(document.getElementById('cfg-preferred-folders').value),
@@ -808,18 +1617,83 @@ async function saveSettings() {
     excludeDirNames: parseLines(document.getElementById('cfg-exclude-dirs').value),
     immichUrl: document.getElementById('cfg-immich-url').value.trim(),
     immichApiKey: document.getElementById('cfg-immich-key').value.trim(),
+    clearImmichApiKey: document.getElementById('cfg-clear-immich-key').checked,
     autoScanImmichAfterDelete: document.getElementById('cfg-auto-scan-immich').checked,
-    pathMappings: parseMappings(document.getElementById('cfg-path-mappings').value),
+    pathMappings: parsedMappings.valid,
+    invalidPathMappingLines: parsedMappings.invalid,
   };
 
   try {
     const res = await api('/api/config', { method: 'PUT', body: JSON.stringify(payload) });
     state.config = res.config;
     document.getElementById('open-immich-link').href = state.config.immichUrl || 'http://localhost:2283';
-    showToast('Settings saved');
-    loadOverviewBadgesOnly();
+    document.getElementById('cfg-immich-key').value = '';
+    document.getElementById('cfg-clear-immich-key').checked = false;
+    const keyStatus = document.getElementById('cfg-immich-key-status');
+    const clearWrap = document.getElementById('cfg-clear-key-wrap');
+    if (res.config.hasImmichApiKey) {
+      keyStatus.textContent = 'API key is saved locally — leave blank to keep current key.';
+      clearWrap.classList.remove('hidden');
+    } else {
+      keyStatus.textContent = 'No API key saved yet.';
+      clearWrap.classList.add('hidden');
+    }
+    renderSettingsFeedback([], res.warnings || []);
+    showToast(res.warnings?.length ? `Settings saved with ${res.warnings.length} warning(s)` : 'Settings saved');
+    loadBadgesOnly();
   } catch (error) {
+    renderSettingsFeedback([error.message], []);
     showToast(error.message);
+  }
+}
+
+async function testImmichConnection(autoFillMappings = false) {
+  const resultEl = document.getElementById('immich-test-result');
+  resultEl.className = 'status-banner status-info';
+  resultEl.textContent = 'Testing connection to Immich...';
+  try {
+    const data = await api('/api/immich/test', {
+      method: 'POST',
+      body: JSON.stringify({
+        immichUrl: document.getElementById('cfg-immich-url').value.trim(),
+        immichApiKey: document.getElementById('cfg-immich-key').value.trim(),
+        clearImmichApiKey: document.getElementById('cfg-clear-immich-key').checked,
+      }),
+    });
+    if (data.connected && data.authValid) {
+      resultEl.className = 'status-banner status-ok';
+      resultEl.textContent = `Connected to Immich v${data.version || '?'} (${data.libraryCount} library(ies) found).`;
+      if (autoFillMappings && Array.isArray(data.libraries)) {
+        const currentLines = parseLines(document.getElementById('cfg-path-mappings').value);
+        const existingPrefixes = new Set(currentLines.map((line) => line.split('=>')[0].trim()));
+        const defaultLocal = state.meta?.defaultPicturesDir || 'C:\\Users\\You\\Pictures';
+        let added = 0;
+        for (const lib of data.libraries) {
+          for (const importPath of lib.importPaths || []) {
+            if (!existingPrefixes.has(importPath)) {
+              currentLines.push(`${importPath} => ${defaultLocal}`);
+              existingPrefixes.add(importPath);
+              added += 1;
+            }
+          }
+        }
+        if (added > 0) {
+          document.getElementById('cfg-path-mappings').value = currentLines.join('\n');
+          showToast(`Added ${added} path mapping template(s) — verify local folders and click Save Settings`);
+        } else {
+          showToast('All Immich library import paths are already listed in Path Mappings');
+        }
+      }
+    } else if (data.connected) {
+      resultEl.className = 'status-banner status-warn';
+      resultEl.textContent = data.authError || 'Immich is reachable, but a valid API key is required.';
+    } else {
+      resultEl.className = 'status-banner status-err';
+      resultEl.textContent = `Could not reach Immich: ${data.error || 'Connection failed'}`;
+    }
+  } catch (error) {
+    resultEl.className = 'status-banner status-err';
+    resultEl.textContent = error.message;
   }
 }
 
@@ -835,8 +1709,39 @@ function attachEventListeners() {
       return;
     }
 
+    const quickAddBtn = event.target.closest('#btn-quick-add-pictures');
+    if (quickAddBtn && state.meta?.defaultPicturesDir) {
+      quickAddBtn.disabled = true;
+      try {
+        const nextFolders = [state.meta.defaultPicturesDir];
+        const res = await api('/api/config', {
+          method: 'PUT',
+          body: JSON.stringify({
+            ...(state.config || {}),
+            sourceFolders: nextFolders,
+            preferredFolders: nextFolders,
+          }),
+        });
+        state.config = res.config;
+        const warnText = res.warnings?.length ? ` (${res.warnings[0]})` : ' — ready to scan!';
+        showToast(`Added ${state.meta.defaultPicturesDir}${warnText}`);
+        await loadOverview();
+      } catch (error) {
+        showToast(error.message);
+      } finally {
+        quickAddBtn.disabled = false;
+      }
+      return;
+    }
+
+    const copyPathBtn = event.target.closest('.btn-copy-path');
+    if (copyPathBtn) {
+      copyTextToClipboard(copyPathBtn.dataset.copyPath || '');
+      return;
+    }
+
     const previewTarget = event.target.closest('[data-preview-url]');
-    if (previewTarget && !event.target.closest('input, button')) {
+    if (previewTarget) {
       openLightbox(
         previewTarget.dataset.previewTitle || '',
         previewTarget.dataset.previewUrl,
@@ -853,20 +1758,36 @@ function attachEventListeners() {
       if (!group) {
         return;
       }
-      if (keepSet.size === 0 && !confirm('You unchecked ALL copies in this group. Soft-delete every copy?')) {
-        return;
-      }
       const toDelete = group.files.filter((f) => !keepSet.has(f.path)).map((f) => f.path);
       if (toDelete.length === 0) {
+        return;
+      }
+      const totalBytes = group.fileSize * toDelete.length;
+      const modeLabel =
+        state.config?.softDeleteMode === 'recycle-bin'
+          ? 'Windows Recycle Bin (no in-app undo)'
+          : 'Quarantine (1-click undo)';
+      const isAllUnchecked = keepSet.size === 0;
+      const confirmed = await openConfirmDialog({
+        title: isAllUnchecked ? 'Delete ALL Copies in Group?' : 'Confirm Exact Duplicate Soft-Delete',
+        message: isAllUnchecked
+          ? `WARNING: You unchecked EVERY copy (${toDelete.length} files, ${formatBytes(totalBytes)}) in this group. Soft-delete all copies to ${modeLabel}?`
+          : `Soft-delete ${toDelete.length} unchecked duplicate copy(ies) (${formatBytes(totalBytes)}) to ${modeLabel}?`,
+        detail: toDelete.slice(0, 5).join('\n') + (toDelete.length > 5 ? `\n…and ${toDelete.length - 5} more` : ''),
+        confirmLabel: isAllUnchecked ? 'Soft-Delete All Copies' : `Soft-Delete ${toDelete.length} File(s)`,
+      });
+      if (!confirmed) {
         return;
       }
       resolveGroupBtn.disabled = true;
       try {
         await performSoftDelete(toDelete, `exact-duplicate:${sha.slice(0, 12)}`);
-        await loadExactDuplicates();
-        loadOverviewBadgesOnly();
+        await loadExactDuplicates(false);
+        loadBadgesOnly();
       } catch (error) {
         showToast(error.message);
+      } finally {
+        resolveGroupBtn.disabled = false;
       }
       return;
     }
@@ -879,66 +1800,112 @@ function attachEventListeners() {
       if (!group) {
         return;
       }
-      const toDelete = group.assets
-        .filter((asset) => !keepSet.has(asset.id) && asset.localPath)
-        .map((asset) => asset.localPath);
+      const candidates = group.assets.filter(
+        (asset) => !keepSet.has(asset.id) && asset.localPath && !state.visualDeletedPaths.has(asset.localPath),
+      );
+      const toDelete = candidates.map((asset) => asset.localPath);
       if (toDelete.length === 0) {
         return;
       }
+      const totalBytes = candidates.reduce((sum, asset) => sum + Number(asset.fileSizeInByte || 0), 0);
+      const modeLabel =
+        state.config?.softDeleteMode === 'recycle-bin'
+          ? 'Windows Recycle Bin (no in-app undo)'
+          : 'Quarantine (1-click restore in Soft-Deleted tab)';
+      const warningPrefix =
+        keepSet.size === 0
+          ? 'WARNING: You unchecked ALL assets in this visual duplicate group! '
+          : 'Visual duplicates are near-matches (not byte-identical). ';
+      const confirmed = await openConfirmDialog({
+        title: keepSet.size === 0 ? 'Delete ALL Visual Duplicates in Group?' : 'Confirm Visual Duplicate Soft-Delete',
+        message: `${warningPrefix}Soft-delete ${toDelete.length} mapped local file(s) (${formatBytes(totalBytes)}) to ${modeLabel}?`,
+        detail: toDelete.slice(0, 5).join('\n') + (toDelete.length > 5 ? `\n…and ${toDelete.length - 5} more` : ''),
+        confirmLabel: `Soft-Delete ${toDelete.length} File(s)`,
+      });
+      if (!confirmed) {
+        return;
+      }
+
       resolveVisualBtn.disabled = true;
       try {
-        await performSoftDelete(toDelete, `visual-duplicate:${groupId.slice(0, 12)}`);
-        await loadVisualDuplicates();
-        loadOverviewBadgesOnly();
+        const result = await performSoftDelete(toDelete, `visual-duplicate:${groupId.slice(0, 12)}`);
+        for (const item of result.deleted || []) {
+          state.visualDeletedPaths.add(item.originalPath);
+        }
+        renderVisualGroups();
+        loadBadgesOnly();
       } catch (error) {
         showToast(error.message);
+      } finally {
+        resolveVisualBtn.disabled = false;
       }
       return;
     }
 
     const restoreOneBtn = event.target.closest('.btn-restore-one');
     if (restoreOneBtn) {
+      restoreOneBtn.disabled = true;
       try {
         const res = await api(`/api/quarantine/${encodeURIComponent(restoreOneBtn.dataset.id)}/restore`, {
           method: 'POST',
         });
-        showToast(`Restored to ${res.restoredPath}`);
-        loadQuarantine();
-        loadOverviewBadgesOnly();
+        state.visualDeletedPaths.delete(res.originalPath);
+        const suffix = res.collisionRenamed ? ' (renamed to avoid overwriting existing file)' : '';
+        showToast(`Restored to ${res.restoredPath}${suffix}`);
+        await loadQuarantine();
+        loadBadgesOnly();
       } catch (error) {
         showToast(error.message);
+      } finally {
+        restoreOneBtn.disabled = false;
       }
       return;
     }
 
     const restoreBatchBtn = event.target.closest('.btn-restore-batch');
     if (restoreBatchBtn) {
+      restoreBatchBtn.disabled = true;
       try {
         const res = await api('/api/quarantine/restore-batch', {
           method: 'POST',
           body: JSON.stringify({ batchId: restoreBatchBtn.dataset.batchId }),
         });
-        showToast(`Restored ${res.restored.length} file(s) from batch`);
-        loadQuarantine();
-        loadOverviewBadgesOnly();
+        for (const item of res.restored || []) {
+          state.visualDeletedPaths.delete(item.originalPath);
+        }
+        const errNote = res.errors?.length ? `, ${res.errors.length} error(s)${formatErrorDetails(res.errors)}` : '';
+        showToast(`Restored ${res.restored.length} file(s) from batch${errNote}`);
+        await loadQuarantine();
+        loadBadgesOnly();
       } catch (error) {
         showToast(error.message);
+      } finally {
+        restoreBatchBtn.disabled = false;
       }
       return;
     }
 
     const purgeOneBtn = event.target.closest('.btn-purge-one');
     if (purgeOneBtn) {
-      if (!confirm('Permanently delete this quarantined file from disk? This cannot be undone.')) {
+      const confirmed = await openConfirmDialog({
+        title: 'Permanently Delete Quarantined File?',
+        message: `Permanently delete this quarantined file (${formatBytes(purgeOneBtn.dataset.size)}) from disk? This cannot be undone.`,
+        detail: purgeOneBtn.dataset.path || '',
+        confirmLabel: 'Permanently Purge',
+      });
+      if (!confirmed) {
         return;
       }
+      purgeOneBtn.disabled = true;
       try {
         await api(`/api/quarantine/${encodeURIComponent(purgeOneBtn.dataset.id)}`, { method: 'DELETE' });
         showToast('File permanently purged');
-        loadQuarantine();
-        loadOverviewBadgesOnly();
+        await loadQuarantine();
+        loadBadgesOnly();
       } catch (error) {
         showToast(error.message);
+      } finally {
+        purgeOneBtn.disabled = false;
       }
     }
   });
@@ -954,7 +1921,7 @@ function attachEventListeners() {
         keepSet.delete(filePath);
       }
       state.exactSelections.set(sha, keepSet);
-      renderExactGroups();
+      updateExactCardStateInPlace(event.target);
       return;
     }
 
@@ -968,7 +1935,7 @@ function attachEventListeners() {
         keepSet.delete(assetId);
       }
       state.visualSelections.set(groupId, keepSet);
-      renderVisualGroups();
+      updateVisualCardStateInPlace(event.target);
       return;
     }
 
@@ -976,7 +1943,26 @@ function attachEventListeners() {
       const checked = event.target.checked;
       document.querySelectorAll('.missing-file-cb').forEach((cb) => {
         cb.checked = checked;
+        if (checked) {
+          state.backupUncheckedMissing.delete(cb.value);
+        } else {
+          state.backupUncheckedMissing.add(cb.value);
+        }
       });
+      return;
+    }
+
+    if (event.target.classList.contains('missing-file-cb')) {
+      if (event.target.checked) {
+        state.backupUncheckedMissing.delete(event.target.value);
+      } else {
+        state.backupUncheckedMissing.add(event.target.value);
+      }
+      const selectAll = document.getElementById('missing-select-all');
+      if (selectAll) {
+        const allCbs = [...document.querySelectorAll('.missing-file-cb')];
+        selectAll.checked = allCbs.length > 0 && allCbs.every((cb) => cb.checked);
+      }
     }
   });
 
@@ -986,8 +1972,21 @@ function attachEventListeners() {
   document.getElementById('btn-backup-rescan').addEventListener('click', () => triggerScan('all'));
 
   document.getElementById('btn-cancel-scan').addEventListener('click', async () => {
-    await api('/api/scan/cancel', { method: 'POST' });
-    showToast('Cancelling scan...');
+    try {
+      await api('/api/scan/cancel', { method: 'POST' });
+      showToast('Cancelling scan...');
+    } catch (error) {
+      showToast(error.message);
+    }
+  });
+
+  document.getElementById('btn-cancel-copy').addEventListener('click', async () => {
+    try {
+      await api('/api/backup/copy-cancel', { method: 'POST' });
+      showToast('Cancelling backup copy...');
+    } catch (error) {
+      showToast(error.message);
+    }
   });
 
   document.getElementById('btn-immich-rescan').addEventListener('click', async () => {
@@ -999,35 +1998,51 @@ function attachEventListeners() {
     }
   });
 
-  document.getElementById('btn-refresh-exact').addEventListener('click', loadExactDuplicates);
-  document.getElementById('exact-search').addEventListener('input', loadExactDuplicates);
-  document.getElementById('exact-media-type').addEventListener('change', loadExactDuplicates);
-  document.getElementById('exact-only-preferred').addEventListener('change', loadExactDuplicates);
-  document.getElementById('exact-only-cross').addEventListener('change', loadExactDuplicates);
+  document.getElementById('btn-refresh-exact').addEventListener('click', () => loadExactDuplicates(false));
+  document.getElementById('exact-search').addEventListener('input', () => {
+    clearTimeout(state.exactSearchTimer);
+    state.exactSearchTimer = setTimeout(() => loadExactDuplicates(false), 250);
+  });
+  document.getElementById('exact-media-type').addEventListener('change', () => loadExactDuplicates(false));
+  document.getElementById('exact-only-preferred').addEventListener('change', () => loadExactDuplicates(false));
+  document.getElementById('exact-only-cross').addEventListener('change', () => loadExactDuplicates(false));
+  document.getElementById('btn-exact-load-more').addEventListener('click', () => {
+    state.exactOffset += state.exactLimit;
+    loadExactDuplicates(true);
+  });
 
   document.getElementById('btn-soft-delete-all-suggested').addEventListener('click', async () => {
-    const paths = [];
-    for (const group of state.exactGroups) {
-      const keepSet = state.exactSelections.get(group.sha256) || new Set([group.suggestedKeepPath]);
-      for (const file of group.files) {
-        if (!keepSet.has(file.path)) {
-          paths.push(file.path);
-        }
-      }
-    }
+    const btn = document.getElementById('btn-soft-delete-all-suggested');
+    const { paths, totalBytes, emptyKeepGroups } = getBulkExactSelectionStats();
     if (paths.length === 0) {
       showToast('No duplicate files selected for soft-delete');
       return;
     }
-    if (!confirm(`Soft-delete ${paths.length} duplicate file(s) across ${state.exactGroups.length} visible group(s)?`)) {
+    const modeLabel =
+      state.config?.softDeleteMode === 'recycle-bin'
+        ? 'Windows Recycle Bin (no in-app undo)'
+        : 'Quarantine (1-click undo)';
+    const allCopiesWarning =
+      emptyKeepGroups > 0
+        ? `WARNING: ${emptyKeepGroups} group(s) have NO kept copy checked — all copies in those group(s) will be deleted! `
+        : '';
+    const confirmed = await openConfirmDialog({
+      title: emptyKeepGroups > 0 ? 'Delete All Copies in Selected Groups?' : 'Confirm Bulk Soft-Delete',
+      message: `${allCopiesWarning}Soft-delete ${paths.length} unchecked file(s) (${formatBytes(totalBytes)}) across ${state.exactGroups.length} visible group(s) to ${modeLabel}?`,
+      confirmLabel: `Soft-Delete ${paths.length} File(s)`,
+    });
+    if (!confirmed) {
       return;
     }
+    btn.disabled = true;
     try {
       await performSoftDelete(paths, 'bulk-exact-duplicates');
-      await loadExactDuplicates();
-      loadOverviewBadgesOnly();
+      await loadExactDuplicates(false);
+      loadBadgesOnly();
     } catch (error) {
       showToast(error.message);
+    } finally {
+      updateBulkExactButton();
     }
   });
 
@@ -1036,55 +2051,180 @@ function attachEventListeners() {
   document.querySelectorAll('.subtab').forEach((btn) => {
     btn.addEventListener('click', () => {
       const target = btn.dataset.backupView;
-      document.querySelectorAll('.subtab').forEach((b) => b.classList.toggle('active', b === btn));
-      document.querySelectorAll('.backup-view').forEach((v) => v.classList.toggle('active', v.id === `backup-view-${target}`));
+      document.querySelectorAll('.subtab').forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', String(active));
+      });
+      document
+        .querySelectorAll('.backup-view')
+        .forEach((v) => v.classList.toggle('active', v.id === `backup-view-${target}`));
     });
   });
 
+  document.getElementById('btn-backup-load-more').addEventListener('click', () => {
+    state.backupMissingOffset += state.backupLimit;
+    loadBackupValidation('append-missing');
+  });
+
+  document.getElementById('btn-backup-relocated-load-more').addEventListener('click', () => {
+    state.backupRelocatedOffset += state.backupLimit;
+    loadBackupValidation('append-relocated');
+  });
+
   document.getElementById('btn-copy-missing').addEventListener('click', async () => {
-    const selectedPaths = [...document.querySelectorAll('.missing-file-cb:checked')].map((cb) => cb.value);
+    const copyBtn = document.getElementById('btn-copy-missing');
+    const selectedCbs = [...document.querySelectorAll('.missing-file-cb:checked')];
+    const selectedPaths = selectedCbs.map((cb) => cb.value);
     if (selectedPaths.length === 0) {
       showToast('Select at least one missing file to copy');
       return;
     }
+    const selectedBytes = selectedCbs.reduce((sum, cb) => sum + Number(cb.dataset.size || 0), 0);
+    const rootSelect = document.getElementById('backup-target-root');
+    const backupRoot =
+      !rootSelect.classList.contains('hidden') && rootSelect.value
+        ? rootSelect.value
+        : state.backupReport?.backupAvailability?.find((item) => item.available)?.path ||
+          state.config?.backupFolders?.[0] ||
+          '';
     const targetSubfolder = document.getElementById('backup-target-subfolder').value.trim();
-    if (!confirm(`Copy ${selectedPaths.length} missing file(s) to your external backup drive?`)) {
+    const destLabel = joinPathDisplay(backupRoot, targetSubfolder);
+
+    const confirmed = await openConfirmDialog({
+      title: 'Copy Missing Files to Backup',
+      message: `Copy ${selectedPaths.length} missing file(s) (${formatBytes(selectedBytes)}) with SHA-256 verification?`,
+      detail: destLabel ? `Destination: ${destLabel}` : '',
+      confirmLabel: 'Start Backup Copy',
+      confirmVariant: 'primary',
+    });
+    if (!confirmed) {
       return;
     }
+
+    copyBtn.disabled = true;
     try {
-      const res = await api('/api/backup/copy-missing', {
+      await api('/api/backup/copy-missing', {
         method: 'POST',
-        body: JSON.stringify({ paths: selectedPaths, targetSubfolder }),
+        body: JSON.stringify({
+          paths: selectedPaths,
+          backupRoot: backupRoot || undefined,
+          targetSubfolder,
+          async: true,
+        }),
       });
-      showToast(`Copied ${res.copied.length} file(s) with SHA-256 verification (${res.errors.length} error(s))`);
-      await loadBackupValidation();
+      const status = await api('/api/backup/copy-status');
+      updateCopyBanner(status.activeCopyJob);
+      if (status.activeCopyJob?.running) {
+        startCopyPolling();
+      } else {
+        const summaryMsg = formatCopyJobSummary(status.activeCopyJob);
+        if (summaryMsg) {
+          showToast(summaryMsg);
+        }
+        await loadBackupValidation('reset');
+        loadBadgesOnly();
+      }
     } catch (error) {
       showToast(error.message);
+      copyBtn.disabled = false;
     }
   });
 
   document.getElementById('btn-refresh-quarantine').addEventListener('click', loadQuarantine);
   document.getElementById('quarantine-show-history').addEventListener('change', loadQuarantine);
+  document.getElementById('quarantine-search').addEventListener('input', renderQuarantineTable);
+
   document.getElementById('btn-purge-all').addEventListener('click', async () => {
-    if (!confirm('Permanently delete ALL active quarantined files from disk? This cannot be undone.')) {
+    const btn = document.getElementById('btn-purge-all');
+    const count = state.quarantineStats.activeCount;
+    const bytes = state.quarantineStats.activeBytes;
+    if (count === 0) {
       return;
     }
+    const confirmed = await openConfirmDialog({
+      title: 'Permanently Purge All Quarantined Files?',
+      message: `Permanently delete ALL ${count} active quarantined file(s) (${formatBytes(bytes)}) from disk? This cannot be undone.`,
+      detail: state.quarantineDir ? `Quarantine folder: ${state.quarantineDir}` : '',
+      confirmLabel: `Purge ${count} File(s)`,
+    });
+    if (!confirmed) {
+      return;
+    }
+    btn.disabled = true;
     try {
       const res = await api('/api/quarantine/purge-all', { method: 'POST' });
-      showToast(`Permanently purged ${res.purgedCount} file(s)`);
-      loadQuarantine();
-      loadOverviewBadgesOnly();
+      const errNote = res.errors?.length ? `, ${res.errors.length} error(s)${formatErrorDetails(res.errors)}` : '';
+      showToast(`Permanently purged ${res.purgedCount} file(s)${errNote}`);
+      await loadQuarantine();
+      loadBadgesOnly();
     } catch (error) {
       showToast(error.message);
+    } finally {
+      btn.disabled = state.quarantineStats.activeCount === 0;
     }
   });
 
+  document.getElementById('btn-refresh-audit').addEventListener('click', () => loadAuditLogs(false));
+  document.getElementById('audit-action-filter').addEventListener('change', () => loadAuditLogs(false));
+  document.getElementById('audit-status-filter').addEventListener('change', () => loadAuditLogs(false));
+  document.getElementById('audit-search').addEventListener('input', () => {
+    clearTimeout(state.auditSearchTimer);
+    state.auditSearchTimer = setTimeout(() => loadAuditLogs(false), 250);
+  });
+  document.getElementById('btn-audit-load-more').addEventListener('click', () => {
+    state.auditOffset += state.auditLimit;
+    loadAuditLogs(true);
+  });
+
   document.getElementById('btn-save-settings').addEventListener('click', saveSettings);
+  document.getElementById('settings-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    saveSettings();
+  });
+  document.getElementById('btn-test-immich').addEventListener('click', () => testImmichConnection(false));
+  document.getElementById('btn-autofill-mappings').addEventListener('click', () => testImmichConnection(true));
+
   document.getElementById('lightbox-close').addEventListener('click', closeLightbox);
-  document.querySelector('.lightbox-backdrop').addEventListener('click', closeLightbox);
+  document.querySelector('#lightbox .lightbox-backdrop').addEventListener('click', closeLightbox);
+
+  document.getElementById('confirm-modal-ok').addEventListener('click', () => closeConfirmDialog(true));
+  document.getElementById('confirm-modal-cancel').addEventListener('click', () => closeConfirmDialog(false));
+  document.getElementById('confirm-modal-close').addEventListener('click', () => closeConfirmDialog(false));
+  document.getElementById('confirm-modal-backdrop').addEventListener('click', () => closeConfirmDialog(false));
+
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') {
-      closeLightbox();
+    const confirmModal = document.getElementById('confirm-modal');
+    const lightbox = document.getElementById('lightbox');
+    const activeModal = !confirmModal.classList.contains('hidden')
+      ? confirmModal
+      : !lightbox.classList.contains('hidden')
+        ? lightbox
+        : null;
+
+    if (event.key === 'Escape' && activeModal) {
+      if (activeModal === confirmModal) {
+        closeConfirmDialog(false);
+      } else {
+        closeLightbox();
+      }
+      return;
+    }
+
+    if (event.key === 'Tab' && activeModal) {
+      const focusables = [...activeModal.querySelectorAll('button:not(:disabled), [href], input:not(:disabled), [tabindex]:not([tabindex="-1"])')];
+      if (focusables.length === 0) {
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
     }
   });
 }

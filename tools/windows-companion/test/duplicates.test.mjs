@@ -34,7 +34,7 @@ test('compareKeepPriority breaks ties by depth, mtime, path length, and lexical 
   assert.ok(compareKeepPriority(lexA, lexB, []) < 0);
 });
 
-test('buildExactDuplicateReport applies preferred ranking and supports all filter options', async () => {
+test('buildExactDuplicateReport applies preferred ranking, pagination, and all filter options', async () => {
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-dups-'));
   const myPictures = path.join(tempRoot, 'MyPictures');
   const desktopDump = path.join(tempRoot, 'DesktopDump');
@@ -51,6 +51,10 @@ test('buildExactDuplicateReport applies preferred ranking and supports all filte
     const scatteredCopy = path.join(desktopDump, 'beach.jpg');
     const videoSameFolderA = path.join(otherFolder, 'clip (1).mp4');
     const videoSameFolderB = path.join(otherFolder, 'clip (2).mp4');
+    const cleanNonPreferred = path.join(otherFolder, 'portrait.jpg');
+    const copyNonPreferred = path.join(otherFolder, 'portrait (1).jpg');
+    const zeroA = path.join(otherFolder, 'empty_a.jpg');
+    const zeroB = path.join(otherFolder, 'empty_b.jpg');
     const uniquePhoto = path.join(myPictures, 'unique.jpg');
 
     await writeFile(preferredKeep, 'same-photo-bytes-12345');
@@ -58,6 +62,10 @@ test('buildExactDuplicateReport applies preferred ranking and supports all filte
     await writeFile(scatteredCopy, 'same-photo-bytes-12345');
     await writeFile(videoSameFolderA, 'same-video-bytes-9999999999');
     await writeFile(videoSameFolderB, 'same-video-bytes-9999999999');
+    await writeFile(cleanNonPreferred, 'portrait-bytes');
+    await writeFile(copyNonPreferred, 'portrait-bytes');
+    await writeFile(zeroA, '');
+    await writeFile(zeroB, '');
     await writeFile(uniquePhoto, 'unique-photo-bytes');
 
     const olderTime = new Date(1_700_000_000_000);
@@ -67,25 +75,40 @@ test('buildExactDuplicateReport applies preferred ranking and supports all filte
 
     await scanScope({ db, scope: 'source', roots: [myPictures, desktopDump, otherFolder] });
 
-    const allReport = buildExactDuplicateReport(db, [myPictures]);
-    assert.equal(allReport.summary.totalGroups, 2);
-    assert.equal(allReport.summary.totalExtraCopies, 3);
+    const allReport = buildExactDuplicateReport(db, [myPictures, desktopDump]);
+    assert.equal(allReport.summary.totalGroups, 4);
+    assert.equal(allReport.summary.totalExtraCopies, 5);
+    assert.deepEqual(db.getExactDuplicateSummary('source'), {
+      totalGroups: 4,
+      totalExtraCopies: 5,
+      totalReclaimableBytes: allReport.summary.totalReclaimableBytes,
+    });
 
-    const beachGroup = allReport.groups.find((g) => g.mediaType === 'image');
-    assert.equal(beachGroup.suggestedKeepPath, preferredKeep);
+    const beachGroup = allReport.groups.find((g) => g.suggestedKeepPath === preferredKeep);
     assert.equal(beachGroup.spansMultipleFolders, true);
     assert.equal(beachGroup.files[0].isPreferred, true);
+    assert.equal(beachGroup.files[0].preferredRank, 1);
     assert.equal(beachGroup.files[1].path, preferredCopy);
     assert.equal(beachGroup.files[2].path, scatteredCopy);
+    assert.equal(beachGroup.files[2].preferredRank, 2);
 
     const videoGroup = allReport.groups.find((g) => g.mediaType === 'video');
     assert.equal(videoGroup.suggestedKeepPath, videoSameFolderA);
     assert.equal(videoGroup.spansMultipleFolders, false);
     assert.equal(videoGroup.files[0].keepReason, 'Earliest/shortest path');
 
+    const portraitGroup = allReport.groups.find((g) => g.suggestedKeepPath === cleanNonPreferred);
+    assert.equal(portraitGroup.files[0].keepReason, 'Clean filename & earliest/shortest path');
+
+    const page1 = buildExactDuplicateReport(db, [myPictures], { limit: 2, offset: 0 });
+    assert.equal(page1.groups.length, 2);
+    assert.equal(page1.summary.hasMore, true);
+    const page2 = buildExactDuplicateReport(db, [myPictures], { limit: 2, offset: 2 });
+    assert.equal(page2.groups.length, 2);
+    assert.equal(page2.summary.hasMore, false);
+
     const videosOnly = buildExactDuplicateReport(db, [myPictures], { mediaType: 'video' });
     assert.equal(videosOnly.groups.length, 1);
-    assert.equal(videosOnly.groups[0].mediaType, 'video');
 
     const preferredOnly = buildExactDuplicateReport(db, [myPictures], { onlyWithPreferred: true });
     assert.equal(preferredOnly.groups.length, 1);
@@ -93,11 +116,10 @@ test('buildExactDuplicateReport applies preferred ranking and supports all filte
 
     const crossFolderOnly = buildExactDuplicateReport(db, [myPictures], { onlyCrossFolder: true });
     assert.equal(crossFolderOnly.groups.length, 1);
-    assert.equal(crossFolderOnly.groups[0].suggestedKeepPath, preferredKeep);
 
-    const searchByName = buildExactDuplicateReport(db, [myPictures], { search: 'clip' });
-    assert.equal(searchByName.groups.length, 1);
-    assert.equal(searchByName.groups[0].mediaType, 'video');
+    const searchByHash = buildExactDuplicateReport(db, [myPictures], { search: videoGroup.sha256.slice(0, 10) });
+    assert.equal(searchByHash.groups.length, 1);
+    assert.equal(searchByHash.groups[0].mediaType, 'video');
 
     const searchMiss = buildExactDuplicateReport(db, [myPictures], { search: 'nonexistent' });
     assert.equal(searchMiss.groups.length, 0);

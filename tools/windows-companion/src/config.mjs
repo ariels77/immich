@@ -1,4 +1,5 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -32,6 +33,26 @@ export function createDefaultConfig(dataDir = getDefaultDataDir()) {
   };
 }
 
+export function normalizeRawFolderPath(raw) {
+  if (typeof raw !== 'string') {
+    return '';
+  }
+  let cleaned = raw.trim();
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'") && cleaned.length >= 2)
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  if (!cleaned) {
+    return '';
+  }
+  if (process.platform === 'win32' && /^[a-zA-Z]:$/.test(cleaned)) {
+    cleaned = `${cleaned}\\`;
+  }
+  return path.resolve(cleaned);
+}
+
 function normalizeFolderList(list) {
   if (!Array.isArray(list)) {
     return [];
@@ -39,14 +60,10 @@ function normalizeFolderList(list) {
   const seen = new Set();
   const result = [];
   for (const raw of list) {
-    if (typeof raw !== 'string') {
+    const resolved = normalizeRawFolderPath(raw);
+    if (!resolved) {
       continue;
     }
-    const trimmed = raw.trim();
-    if (!trimmed) {
-      continue;
-    }
-    const resolved = path.resolve(trimmed);
     const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
     if (!seen.has(key)) {
       seen.add(key);
@@ -66,11 +83,11 @@ function normalizePathMappings(mappings) {
       continue;
     }
     const containerPrefix = typeof item.containerPrefix === 'string' ? item.containerPrefix.trim() : '';
-    const localPrefix = typeof item.localPrefix === 'string' ? item.localPrefix.trim() : '';
+    const localPrefix = normalizeRawFolderPath(item.localPrefix);
     if (containerPrefix && localPrefix) {
       result.push({
         containerPrefix: containerPrefix.replaceAll('\\', '/').replace(/\/+$/, ''),
-        localPrefix: path.resolve(localPrefix),
+        localPrefix,
       });
     }
   }
@@ -79,13 +96,11 @@ function normalizePathMappings(mappings) {
 
 export function sanitizeConfig(raw, dataDir = getDefaultDataDir()) {
   const defaults = createDefaultConfig(dataDir);
-  const input = raw && typeof raw === 'object' ? raw : {};
+  const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
 
   const softDeleteMode = input.softDeleteMode === 'recycle-bin' ? 'recycle-bin' : 'quarantine';
-  const quarantineDir =
-    typeof input.quarantineDir === 'string' && input.quarantineDir.trim()
-      ? path.resolve(input.quarantineDir.trim())
-      : defaults.quarantineDir;
+  const normalizedQuarantine = normalizeRawFolderPath(input.quarantineDir);
+  const quarantineDir = normalizedQuarantine || defaults.quarantineDir;
 
   const excludeDirNames = Array.isArray(input.excludeDirNames)
     ? [...new Set(input.excludeDirNames.map((name) => String(name).trim().toLowerCase()).filter(Boolean))]
@@ -118,6 +133,88 @@ export function sanitizeConfig(raw, dataDir = getDefaultDataDir()) {
   };
 }
 
+export function validateConfigInput(raw, dataDir = getDefaultDataDir()) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      valid: false,
+      errors: ['Configuration payload must be a JSON object'],
+      warnings: [],
+      config: null,
+    };
+  }
+
+  const errors = [];
+  const warnings = [];
+
+  if (typeof raw.immichUrl === 'string' && raw.immichUrl.trim()) {
+    const candidate = raw.immichUrl.trim();
+    let validUrl = false;
+    try {
+      const parsed = new URL(candidate);
+      validUrl = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+      validUrl = false;
+    }
+    if (!validUrl) {
+      errors.push('Immich Server URL must start with http:// or https:// (for example http://localhost:2283)');
+    }
+  }
+
+  if (Array.isArray(raw.invalidPathMappingLines) && raw.invalidPathMappingLines.length > 0) {
+    errors.push(
+      `Invalid path mapping format (expected "/container/path => C:\\Local\\Path"): ${raw.invalidPathMappingLines.slice(0, 3).join('; ')}`,
+    );
+  }
+
+  const config = sanitizeConfig(raw, dataDir);
+
+  for (const sourceFolder of config.sourceFolders) {
+    if (isPathInside(sourceFolder, config.quarantineDir)) {
+      errors.push(
+        `Quarantine directory (${config.quarantineDir}) cannot equal or contain PC source folder (${sourceFolder})`,
+      );
+    }
+  }
+
+  for (const sourceFolder of config.sourceFolders) {
+    for (const backupFolder of config.backupFolders) {
+      if (isPathInside(sourceFolder, backupFolder) || isPathInside(backupFolder, sourceFolder)) {
+        warnings.push(
+          `PC folder (${sourceFolder}) overlaps with Backup folder (${backupFolder}) — overlapping backup folders can create misleading duplicate matches`,
+        );
+      }
+    }
+  }
+
+  for (let i = 0; i < config.sourceFolders.length; i += 1) {
+    for (let j = i + 1; j < config.sourceFolders.length; j += 1) {
+      if (
+        isPathInside(config.sourceFolders[i], config.sourceFolders[j]) ||
+        isPathInside(config.sourceFolders[j], config.sourceFolders[i])
+      ) {
+        warnings.push(
+          `Nested PC source folders detected (${config.sourceFolders[i]} and ${config.sourceFolders[j]}) — keeping only the parent folder avoids redundant scanning`,
+        );
+      }
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    config,
+  };
+}
+
+export function redactConfig(config) {
+  return {
+    ...config,
+    immichApiKey: '',
+    hasImmichApiKey: Boolean(config.immichApiKey),
+  };
+}
+
 export class ConfigStore {
   constructor(dataDir = getDefaultDataDir()) {
     this.dataDir = path.resolve(dataDir);
@@ -139,7 +236,17 @@ export class ConfigStore {
   async save(nextConfig) {
     const sanitized = sanitizeConfig(nextConfig, this.dataDir);
     await mkdir(this.dataDir, { recursive: true });
-    await writeFile(this.configPath, JSON.stringify(sanitized, null, 2) + '\n', 'utf8');
+    const tempPath = `${this.configPath}.tmp-${randomUUID()}`;
+    const serialized = JSON.stringify(sanitized, null, 2) + '\n';
+    try {
+      await writeFile(tempPath, serialized, { encoding: 'utf8', mode: 0o600 });
+      await chmod(tempPath, 0o600).catch(() => {});
+      await rename(tempPath, this.configPath);
+      await chmod(this.configPath, 0o600).catch(() => {});
+    } catch (error) {
+      await unlink(tempPath).catch(() => {});
+      throw error;
+    }
     return sanitized;
   }
 }

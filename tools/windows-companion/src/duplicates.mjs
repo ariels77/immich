@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { isPathInside } from './config.mjs';
+import { isPathInside, normalizeComparePath } from './config.mjs';
 import { isBrowserPreviewable } from './media.mjs';
 
 const COPY_NAME_PATTERNS = [
@@ -67,7 +67,7 @@ function buildKeepReason(file, preferredFolders) {
 export function buildExactDuplicateReport(
   db,
   preferredFolders = [],
-  { search = '', mediaType = 'all', onlyWithPreferred = false, onlyCrossFolder = false, limit = 500 } = {},
+  { search = '', mediaType = 'all', onlyWithPreferred = false, onlyCrossFolder = false, limit = 200, offset = 0 } = {},
 ) {
   const groupedMap = db.getDuplicateGroupsByScope('source');
   const normalizedSearch = search.trim().toLowerCase();
@@ -84,7 +84,7 @@ export function buildExactDuplicateReport(
 
     const sorted = [...rawFiles].sort((a, b) => compareKeepPriority(a, b, preferredFolders));
     const keeper = sorted[0];
-    const distinctDirs = new Set(sorted.map((item) => path.dirname(item.path).toLowerCase()));
+    const distinctDirs = new Set(sorted.map((item) => normalizeComparePath(path.dirname(item.path))));
     const hasPreferred = Number.isFinite(getPreferredRank(keeper.path, preferredFolders));
     const fileSize = Number(keeper.size);
     const reclaimableBytes = fileSize * (sorted.length - 1);
@@ -144,6 +144,11 @@ export function buildExactDuplicateReport(
   }
 
   groups.sort((a, b) => b.reclaimableBytes - a.reclaimableBytes || b.count - a.count);
+  const filteredExtraCopies = groups.reduce((sum, g) => sum + (g.count - 1), 0);
+  const filteredReclaimableBytes = groups.reduce((sum, g) => sum + g.reclaimableBytes, 0);
+  const safeOffset = Math.max(0, Number.isFinite(Number(offset)) ? Number(offset) : 0);
+  const safeLimit = Math.max(0, Number.isFinite(Number(limit)) ? Number(limit) : 200);
+  const sliced = safeLimit === 0 ? [] : groups.slice(safeOffset, safeOffset + safeLimit);
 
   return {
     summary: {
@@ -151,7 +156,12 @@ export function buildExactDuplicateReport(
       filteredGroups: groups.length,
       totalExtraCopies: totalDuplicateFiles,
       totalReclaimableBytes,
+      filteredExtraCopies,
+      filteredReclaimableBytes,
+      offset: safeOffset,
+      limit: safeLimit,
+      hasMore: safeLimit > 0 && safeOffset + safeLimit < groups.length,
     },
-    groups: groups.slice(0, limit),
+    groups: sliced,
   };
 }

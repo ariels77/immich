@@ -1,38 +1,29 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { access, copyFile, lstat, mkdir, rename, unlink } from 'node:fs/promises';
+import { copyFile, mkdir, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { isPathInside } from './config.mjs';
+import { pathExists, resolveCollisionFreePath, validateRealFileInsideRoots } from './fs-utils.mjs';
 import { hashFileSha256 } from './scanner.mjs';
 
-const execFileAsync = promisify(execFile);
+const defaultExecFileAsync = promisify(execFile);
+const activeEntryLocks = new Set();
 
-async function pathExists(filePath) {
-  try {
-    await access(filePath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function resolveCollisionFreePath(targetPath) {
-  if (!(await pathExists(targetPath))) {
-    return targetPath;
-  }
-  const parsed = path.parse(targetPath);
-  for (let counter = 1; counter < 10_000; counter += 1) {
-    const candidate = path.join(parsed.dir, `${parsed.name}_${counter}${parsed.ext}`);
-    if (!(await pathExists(candidate))) {
-      return candidate;
-    }
-  }
-  return path.join(parsed.dir, `${parsed.name}_${Date.now()}${parsed.ext}`);
+function createDomainError(statusCode, message) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
 }
 
 export function buildQuarantineRelativePath(originalPath) {
   const resolved = path.resolve(originalPath);
+  const uncMatch = /^\\\\([^\\]+)\\([^\\]+)\\?(.*)$/.exec(originalPath);
+  if (uncMatch) {
+    const host = uncMatch[1].replace(/[^a-zA-Z0-9._-]/g, '_');
+    const share = uncMatch[2].replace(/[^a-zA-Z0-9._-]/g, '_');
+    const rest = uncMatch[3].replace(/^[\\/]+/, '');
+    return rest ? path.join('unc', host, share, rest) : path.join('unc', host, share);
+  }
   const parsed = path.parse(resolved);
   const drivePrefix = parsed.root
     .replace(/[:\\/]+/g, '')
@@ -42,12 +33,18 @@ export function buildQuarantineRelativePath(originalPath) {
   return drivePrefix ? path.join(drivePrefix, relative) : relative;
 }
 
-export async function safeMoveFile(sourcePath, destinationPath, expectedSha256 = null) {
-  await mkdir(path.dirname(destinationPath), { recursive: true });
+export async function safeMoveFile(
+  sourcePath,
+  destinationPath,
+  expectedSha256 = null,
+  fsOps = { mkdir, rename, copyFile, unlink, hashFileSha256 },
+) {
+  const ops = { mkdir, rename, copyFile, unlink, hashFileSha256, ...fsOps };
+  await ops.mkdir(path.dirname(destinationPath), { recursive: true });
   const finalDest = await resolveCollisionFreePath(destinationPath);
 
   try {
-    await rename(sourcePath, finalDest);
+    await ops.rename(sourcePath, finalDest);
     return finalDest;
   } catch (error) {
     if (!error || (error.code !== 'EXDEV' && error.code !== 'EPERM')) {
@@ -56,77 +53,127 @@ export async function safeMoveFile(sourcePath, destinationPath, expectedSha256 =
   }
 
   const tempDest = `${finalDest}.tmp-${randomUUID()}`;
-  const sourceHash = expectedSha256 ?? (await hashFileSha256(sourcePath));
+  const sourceHash = expectedSha256 ?? (await ops.hashFileSha256(sourcePath));
+  let promoted = false;
   try {
-    await copyFile(sourcePath, tempDest);
-    const copiedHash = await hashFileSha256(tempDest);
+    await ops.copyFile(sourcePath, tempDest);
+    const copiedHash = await ops.hashFileSha256(tempDest);
     if (copiedHash !== sourceHash) {
-      await unlink(tempDest).catch(() => {});
+      await ops.unlink(tempDest).catch(() => {});
       throw new Error(`Checksum mismatch while moving ${sourcePath} to ${finalDest}`);
     }
-    await rename(tempDest, finalDest);
-    await unlink(sourcePath);
+    await ops.rename(tempDest, finalDest);
+    promoted = true;
+    await ops.unlink(sourcePath);
     return finalDest;
   } catch (error) {
-    await unlink(tempDest).catch(() => {});
+    if (promoted) {
+      await ops.unlink(finalDest).catch(() => {});
+    } else {
+      await ops.unlink(tempDest).catch(() => {});
+    }
     throw error;
   }
 }
 
-export async function sendToWindowsRecycleBin(filePath) {
-  if (process.platform !== 'win32') {
-    throw new Error('Windows Recycle Bin mode is only available on Windows');
+export async function sendToWindowsRecycleBin(
+  filePath,
+  { platform = process.platform, execFileImpl = defaultExecFileAsync } = {},
+) {
+  if (platform !== 'win32') {
+    throw createDomainError(400, 'Windows Recycle Bin mode is only available on Windows');
   }
   const script =
-    "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($args[0], 'OnlyErrorDialogs', 'SendToRecycleBin')";
-  await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script, path.resolve(filePath)], {
+    "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($env:IMMICH_DELETE_PATH, 'OnlyErrorDialogs', 'SendToRecycleBin')";
+  await execFileImpl('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
     windowsHide: true,
+    env: {
+      ...process.env,
+      IMMICH_DELETE_PATH: path.resolve(filePath),
+    },
   });
 }
 
-export function isPathAllowedForSoftDelete(targetPath, config) {
-  const resolved = path.resolve(targetPath);
-  if (isPathInside(resolved, config.quarantineDir)) {
-    return false;
-  }
-  return config.sourceFolders.some((root) => isPathInside(resolved, root));
+function createCompactBatchId() {
+  const now = new Date();
+  const stamp = [
+    now.getUTCFullYear(),
+    String(now.getUTCMonth() + 1).padStart(2, '0'),
+    String(now.getUTCDate()).padStart(2, '0'),
+    'T',
+    String(now.getUTCHours()).padStart(2, '0'),
+    String(now.getUTCMinutes()).padStart(2, '0'),
+    String(now.getUTCSeconds()).padStart(2, '0'),
+  ].join('');
+  return `${stamp}_${randomUUID().slice(0, 8)}`;
 }
 
-export async function softDeleteFiles({ db, paths, config, reason = 'duplicate', mode = null }) {
+async function resolveCurrentSha256(db, resolvedPath, info) {
+  const indexed = db.getFileByPath('source', resolvedPath);
+  if (
+    indexed?.sha256 &&
+    Number(indexed.size) === Number(info.size) &&
+    Number(indexed.mtime_ms) === Math.trunc(info.mtimeMs)
+  ) {
+    return indexed.sha256;
+  }
+  return hashFileSha256(resolvedPath);
+}
+
+export async function softDeleteFiles({
+  db,
+  paths,
+  config,
+  reason = 'duplicate',
+  mode = null,
+  auditLogger = null,
+}) {
   const selectedMode = mode ?? config.softDeleteMode ?? 'quarantine';
-  const batchId = new Date().toISOString().replace(/[:.]/g, '-') + '_' + randomUUID().slice(0, 8);
+  const batchId = createCompactBatchId();
   const deleted = [];
   const errors = [];
 
   for (const rawPath of paths) {
-    const resolved = path.resolve(rawPath);
-    if (!isPathAllowedForSoftDelete(resolved, config)) {
-      errors.push({ path: resolved, message: 'Path is outside configured PC source folders' });
+    const resolved = path.resolve(String(rawPath));
+    const check = await validateRealFileInsideRoots(resolved, config.sourceFolders || [], {
+      excludedRoots: config.quarantineDir ? [config.quarantineDir] : [],
+    });
+
+    if (!check.ok) {
+      const message =
+        check.reason === 'symlink'
+          ? 'Symbolic links cannot be soft-deleted'
+          : check.reason === 'symlink-escape' || check.reason === 'outside' || check.reason === 'excluded'
+            ? 'Path is outside configured PC source folders'
+            : check.message;
+      errors.push({ path: resolved, message });
+      if (auditLogger) {
+        await auditLogger.record({
+          action: 'soft_delete',
+          status: 'error',
+          sourcePath: resolved,
+          batchId,
+          mode: selectedMode,
+          reason,
+          errorMessage: message,
+        });
+      }
       continue;
     }
 
-    try {
-      const info = await lstat(resolved);
-      if (info.isSymbolicLink()) {
-        errors.push({ path: resolved, message: 'Symbolic links cannot be soft-deleted' });
-        continue;
-      }
-      if (!info.isFile()) {
-        errors.push({ path: resolved, message: 'Path is not a file' });
-        continue;
-      }
+    let sha256 = null;
+    const size = Number(check.info.size);
 
-      const indexed = db.getFileByPath('source', resolved);
-      const sha256 = indexed?.sha256 ?? (await hashFileSha256(resolved));
-      const size = Number(info.size);
+    try {
+      sha256 = await resolveCurrentSha256(db, resolved, check.info);
       let quarantinePath = null;
 
       if (selectedMode === 'recycle-bin') {
-        await sendToWindowsRecycleBin(resolved);
+        await sendToWindowsRecycleBin(check.realPath);
       } else {
         const relativeSubpath = buildQuarantineRelativePath(resolved);
         const targetPath = path.join(config.quarantineDir, batchId, relativeSubpath);
-        quarantinePath = await safeMoveFile(resolved, targetPath, sha256);
+        quarantinePath = await safeMoveFile(check.realPath, targetPath, sha256);
       }
 
       const entry = {
@@ -140,56 +187,183 @@ export async function softDeleteFiles({ db, paths, config, reason = 'duplicate',
         reason,
         deletedAt: new Date().toISOString(),
       };
-      db.insertSoftDelete(entry);
-      db.deleteFileByPath('source', resolved);
+      db.runInTransaction(() => {
+        db.insertSoftDelete(entry);
+        db.deleteFileByPath('source', resolved);
+      });
       deleted.push(entry);
+
+      if (auditLogger) {
+        await auditLogger.record({
+          action: 'soft_delete',
+          status: 'success',
+          sourcePath: resolved,
+          destinationPath: quarantinePath,
+          sha256,
+          size,
+          batchId,
+          mode: selectedMode,
+          reason,
+          metadata: { entryId: entry.id },
+        });
+      }
     } catch (error) {
-      errors.push({ path: resolved, message: error?.message ?? String(error) });
+      const message = error?.message ?? String(error);
+      errors.push({ path: resolved, message });
+      if (auditLogger) {
+        await auditLogger.record({
+          action: 'soft_delete',
+          status: 'error',
+          sourcePath: resolved,
+          sha256,
+          size,
+          batchId,
+          mode: selectedMode,
+          reason,
+          errorMessage: message,
+        });
+      }
     }
   }
 
   return { batchId, mode: selectedMode, deleted, errors };
 }
 
-export async function restoreSoftDeleteEntry({ db, id }) {
-  const entry = db.getSoftDeleteById(id);
-  if (!entry) {
-    throw new Error(`Soft-delete entry ${id} not found`);
+export async function restoreSoftDeleteEntry({ db, id, auditLogger = null }) {
+  if (activeEntryLocks.has(id)) {
+    throw createDomainError(409, `Entry ${id} is currently being processed`);
   }
-  if (entry.restoredAt) {
-    throw new Error(`Entry ${id} was already restored`);
-  }
-  if (entry.purgedAt) {
-    throw new Error(`Entry ${id} was permanently purged`);
-  }
-  if (entry.mode !== 'quarantine' || !entry.quarantinePath) {
-    throw new Error('Recycle Bin entries must be restored from the Windows Recycle Bin');
-  }
+  activeEntryLocks.add(id);
 
-  const restoredPath = await safeMoveFile(entry.quarantinePath, entry.originalPath, entry.sha256);
-  const restoredAt = new Date().toISOString();
-  db.markSoftDeleteRestored(id, restoredAt);
+  let entry = null;
+  try {
+    entry = db.getSoftDeleteById(id);
+    if (!entry) {
+      throw createDomainError(404, `Soft-delete entry ${id} not found`);
+    }
+    if (entry.restoredAt) {
+      throw createDomainError(409, `Entry ${id} was already restored`);
+    }
+    if (entry.purgedAt) {
+      throw createDomainError(409, `Entry ${id} was permanently purged`);
+    }
+    if (entry.mode !== 'quarantine' || !entry.quarantinePath) {
+      throw createDomainError(400, 'Recycle Bin entries must be restored from the Windows Recycle Bin');
+    }
 
-  return {
-    id,
-    originalPath: entry.originalPath,
-    restoredPath,
-    restoredAt,
-  };
+    const restoredPath = await safeMoveFile(entry.quarantinePath, entry.originalPath, entry.sha256);
+    const restoredAt = new Date().toISOString();
+    db.markSoftDeleteRestored(id, restoredAt);
+
+    if (auditLogger) {
+      await auditLogger.record({
+        action: 'restore',
+        status: 'success',
+        sourcePath: entry.quarantinePath,
+        destinationPath: restoredPath,
+        sha256: entry.sha256,
+        size: entry.size,
+        batchId: entry.batchId,
+        mode: entry.mode,
+        reason: entry.reason,
+        metadata: {
+          entryId: id,
+          originalPath: entry.originalPath,
+          collisionRenamed: restoredPath !== entry.originalPath,
+        },
+      });
+    }
+
+    return {
+      id,
+      originalPath: entry.originalPath,
+      restoredPath,
+      restoredAt,
+      collisionRenamed: restoredPath !== entry.originalPath,
+    };
+  } catch (error) {
+    if (auditLogger) {
+      await auditLogger.record({
+        action: 'restore',
+        status: 'error',
+        sourcePath: entry?.quarantinePath ?? null,
+        destinationPath: entry?.originalPath ?? null,
+        sha256: entry?.sha256 ?? null,
+        size: entry?.size ?? 0,
+        batchId: entry?.batchId ?? null,
+        mode: entry?.mode ?? null,
+        reason: entry?.reason ?? null,
+        errorMessage: error?.message ?? String(error),
+        metadata: { entryId: id },
+      });
+    }
+    throw error;
+  } finally {
+    activeEntryLocks.delete(id);
+  }
 }
 
-export async function purgeSoftDeleteEntry({ db, id }) {
-  const entry = db.getSoftDeleteById(id);
-  if (!entry) {
-    throw new Error(`Soft-delete entry ${id} not found`);
+export async function purgeSoftDeleteEntry({ db, id, auditLogger = null }) {
+  if (activeEntryLocks.has(id)) {
+    throw createDomainError(409, `Entry ${id} is currently being processed`);
   }
-  if (entry.purgedAt || entry.restoredAt) {
-    return { id, alreadyClosed: true };
+  activeEntryLocks.add(id);
+
+  let entry = null;
+  try {
+    entry = db.getSoftDeleteById(id);
+    if (!entry) {
+      throw createDomainError(404, `Soft-delete entry ${id} not found`);
+    }
+    if (entry.purgedAt || entry.restoredAt) {
+      return { id, alreadyClosed: true };
+    }
+    if (entry.mode !== 'quarantine' || !entry.quarantinePath) {
+      throw createDomainError(
+        400,
+        'Recycle Bin entries cannot be purged from Companion — empty them from the Windows Recycle Bin instead',
+      );
+    }
+
+    if (await pathExists(entry.quarantinePath)) {
+      await unlink(entry.quarantinePath);
+    }
+    const purgedAt = new Date().toISOString();
+    db.markSoftDeletePurged(id, purgedAt);
+
+    if (auditLogger) {
+      await auditLogger.record({
+        action: 'purge',
+        status: 'success',
+        sourcePath: entry.quarantinePath,
+        destinationPath: null,
+        sha256: entry.sha256,
+        size: entry.size,
+        batchId: entry.batchId,
+        mode: entry.mode,
+        reason: entry.reason,
+        metadata: { entryId: id, originalPath: entry.originalPath },
+      });
+    }
+
+    return { id, purgedAt };
+  } catch (error) {
+    if (auditLogger) {
+      await auditLogger.record({
+        action: 'purge',
+        status: 'error',
+        sourcePath: entry?.quarantinePath ?? null,
+        sha256: entry?.sha256 ?? null,
+        size: entry?.size ?? 0,
+        batchId: entry?.batchId ?? null,
+        mode: entry?.mode ?? null,
+        reason: entry?.reason ?? null,
+        errorMessage: error?.message ?? String(error),
+        metadata: { entryId: id },
+      });
+    }
+    throw error;
+  } finally {
+    activeEntryLocks.delete(id);
   }
-  if (entry.quarantinePath && (await pathExists(entry.quarantinePath))) {
-    await unlink(entry.quarantinePath);
-  }
-  const purgedAt = new Date().toISOString();
-  db.markSoftDeletePurged(id, purgedAt);
-  return { id, purgedAt };
 }

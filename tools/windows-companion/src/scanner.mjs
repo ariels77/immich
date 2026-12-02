@@ -5,13 +5,40 @@ import path from 'node:path';
 import { isPathInside, normalizeComparePath } from './config.mjs';
 import { SYSTEM_EXCLUDED_DIR_NAMES, classifyMediaType, getExtension } from './media.mjs';
 
-export function hashFileSha256(filePath) {
+export function hashFileSha256(filePath, signal = null) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Hashing aborted', 'AbortError'));
+      return;
+    }
+
     const hash = createHash('sha256');
     const stream = createReadStream(filePath, { highWaterMark: 256 * 1024 });
+
+    const cleanup = () => {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const onAbort = () => {
+      const abortError = new DOMException('Hashing aborted', 'AbortError');
+      stream.destroy(abortError);
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
     stream.on('data', (chunk) => hash.update(chunk));
-    stream.on('error', reject);
-    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('error', (error) => {
+      cleanup();
+      reject(error);
+    });
+    stream.on('end', () => {
+      cleanup();
+      resolve(hash.digest('hex'));
+    });
   });
 }
 
@@ -143,74 +170,77 @@ export async function scanScope({
 
   try {
     const BATCH_COMMIT_SIZE = 200;
-    let pendingWrites = 0;
-    let inTransaction = false;
+    const pendingOps = [];
 
-    const ensureTransaction = () => {
-      if (!inTransaction) {
-        db.beginTransaction();
-        inTransaction = true;
+    const flushPendingOps = () => {
+      if (pendingOps.length === 0) {
+        return;
       }
+      db.runInTransaction(() => {
+        for (const op of pendingOps) {
+          if (op.type === 'touch') {
+            db.touchFileScan(op.scope, op.filePath, op.scanId, op.rootPath, op.relativePath);
+          } else {
+            db.upsertFile(op.record);
+          }
+        }
+      });
+      pendingOps.length = 0;
     };
 
-    const flushTransaction = () => {
-      if (inTransaction) {
-        db.commitTransaction();
-        inTransaction = false;
-        pendingWrites = 0;
-      }
-    };
-
-    try {
+    if (!signal?.aborted) {
       removedFiles += db.deleteScopeFilesNotInRoots(scope, normalizedRoots);
+    }
 
-      for (const rootPath of availableRoots) {
+    for (const rootPath of availableRoots) {
+      if (signal?.aborted) {
+        break;
+      }
+      emitProgress('scanning', rootPath);
+
+      for await (const { fullPath, mediaType } of walkMediaFiles(rootPath, {
+        excludedNames,
+        quarantineDir,
+        allowedExtensions,
+        errors,
+        signal,
+      })) {
         if (signal?.aborted) {
           break;
         }
-        emitProgress('scanning', rootPath);
+        const compareKey = normalizeComparePath(fullPath);
+        if (visitedPaths.has(compareKey)) {
+          continue;
+        }
+        visitedPaths.add(compareKey);
 
-        for await (const { fullPath, mediaType } of walkMediaFiles(rootPath, {
-          excludedNames,
-          quarantineDir,
-          allowedExtensions,
-          errors,
-          signal,
-        })) {
-          if (signal?.aborted) {
-            break;
-          }
-          const compareKey = normalizeComparePath(fullPath);
-          if (visitedPaths.has(compareKey)) {
-            continue;
-          }
-          visitedPaths.add(compareKey);
+        let info;
+        try {
+          info = await stat(fullPath);
+        } catch (error) {
+          errors.push({ path: fullPath, message: error?.message ?? String(error) });
+          continue;
+        }
 
-          let info;
+        const size = Number(info.size);
+        const mtimeMs = Math.trunc(info.mtimeMs);
+        const birthtimeMs = Math.trunc(info.birthtimeMs || info.mtimeMs);
+        const relativePath = path.relative(rootPath, fullPath);
+        const existing = db.getFileByPath(scope, fullPath);
+
+        if (existing && Number(existing.size) === size && Number(existing.mtime_ms) === mtimeMs) {
+          pendingOps.push({ type: 'touch', scope, filePath: fullPath, scanId, rootPath, relativePath });
+          reusedFiles += 1;
+          totalFiles += 1;
+        } else {
           try {
-            info = await stat(fullPath);
-          } catch (error) {
-            errors.push({ path: fullPath, message: error?.message ?? String(error) });
-            continue;
-          }
-
-          const size = Number(info.size);
-          const mtimeMs = Math.trunc(info.mtimeMs);
-          const birthtimeMs = Math.trunc(info.birthtimeMs || info.mtimeMs);
-          const relativePath = path.relative(rootPath, fullPath);
-          const existing = db.getFileByPath(scope, fullPath);
-
-          if (existing && Number(existing.size) === size && Number(existing.mtime_ms) === mtimeMs) {
-            ensureTransaction();
-            db.touchFileScan(scope, fullPath, scanId, rootPath, relativePath);
-            reusedFiles += 1;
-            totalFiles += 1;
-            pendingWrites += 1;
-          } else {
-            try {
-              const sha256 = await hashFileSha256(fullPath);
-              ensureTransaction();
-              db.upsertFile({
+            const sha256 = await hashFileSha256(fullPath, signal);
+            if (signal?.aborted) {
+              break;
+            }
+            pendingOps.push({
+              type: 'upsert',
+              record: {
                 path: fullPath,
                 scope,
                 rootPath,
@@ -224,36 +254,32 @@ export async function scanScope({
                 sha256,
                 scanId,
                 updatedAt: new Date().toISOString(),
-              });
-              hashedFiles += 1;
-              totalFiles += 1;
-              pendingWrites += 1;
-            } catch (error) {
-              errors.push({ path: fullPath, message: error?.message ?? String(error) });
+              },
+            });
+            hashedFiles += 1;
+            totalFiles += 1;
+          } catch (error) {
+            if (signal?.aborted || error?.name === 'AbortError') {
+              break;
             }
-          }
-
-          if (pendingWrites >= BATCH_COMMIT_SIZE) {
-            flushTransaction();
-          }
-
-          if (totalFiles % 25 === 0) {
-            emitProgress('scanning', fullPath);
+            errors.push({ path: fullPath, message: error?.message ?? String(error) });
           }
         }
 
-        flushTransaction();
+        if (pendingOps.length >= BATCH_COMMIT_SIZE) {
+          flushPendingOps();
+        }
 
-        if (!signal?.aborted) {
-          removedFiles += db.deleteUnseenForRoot(scope, rootPath, scanId);
+        if (totalFiles > 0 && totalFiles % 25 === 0) {
+          emitProgress('scanning', fullPath);
         }
       }
-    } catch (innerError) {
-      if (inTransaction) {
-        db.rollbackTransaction();
-        inTransaction = false;
+
+      flushPendingOps();
+
+      if (!signal?.aborted) {
+        removedFiles += db.deleteUnseenForRoot(scope, rootPath, scanId);
       }
-      throw innerError;
     }
 
     const status = signal?.aborted ? 'cancelled' : 'completed';
@@ -266,6 +292,7 @@ export async function scanScope({
       reusedFiles,
       removedFiles,
       errorCount: errors.length,
+      errors: errors.slice(0, 50),
       status,
     });
 
@@ -287,16 +314,20 @@ export async function scanScope({
     };
   } catch (error) {
     const finishedAt = new Date().toISOString();
-    db.updateScanRecord({
-      id: scanId,
-      finishedAt,
-      totalFiles,
-      hashedFiles,
-      reusedFiles,
-      removedFiles,
-      errorCount: errors.length + 1,
-      status: 'failed',
-    });
+    const errorRecord = { path: scope, message: error?.message ?? String(error) };
+    try {
+      db.updateScanRecord({
+        id: scanId,
+        finishedAt,
+        totalFiles,
+        hashedFiles,
+        reusedFiles,
+        removedFiles,
+        errorCount: errors.length + 1,
+        errors: [...errors.slice(0, 49), errorRecord],
+        status: 'failed',
+      });
+    } catch {}
     throw error;
   }
 }
