@@ -157,6 +157,11 @@
               <option value="image">Images Only</option>
               <option value="video">Videos Only</option>
             </select>
+            <select id="exact-page-size" class="input input-sm page-size-select" aria-label="Groups per page">
+              <option value="25">25 / page</option>
+              <option value="50" selected>50 / page</option>
+              <option value="100">100 / page</option>
+            </select>
             <label class="checkbox-label">
               <input type="checkbox" id="exact-only-preferred" />
               <span>Has copy in preferred folder</span>
@@ -165,9 +170,13 @@
               <input type="checkbox" id="exact-only-cross" />
               <span>Spans multiple folders</span>
             </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="exact-show-previews" checked />
+              <span>Show previews</span>
+            </label>
           </div>
 
-          <div id="exact-summary-bar" class="summary-strip"></div>
+          <div id="exact-summary-bar" class="summary-strip" role="status" aria-live="polite"></div>
           <div id="exact-groups-list" class="groups-stack"></div>
           <div id="exact-pagination" class="pagination-bar hidden">
             <button type="button" class="btn btn-secondary" id="btn-exact-load-more">Load More Groups</button>
@@ -185,7 +194,11 @@
             </div>
           </header>
 
+          <div id="visual-summary-bar" class="summary-strip" role="status" aria-live="polite"></div>
           <div id="visual-groups-list" class="groups-stack"></div>
+          <div id="visual-pagination" class="pagination-bar hidden">
+            <button type="button" class="btn btn-secondary" id="btn-visual-load-more">Load More Groups</button>
+          </div>
         </section>
 
         <section id="tab-backup" class="tab-panel">

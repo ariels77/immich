@@ -356,6 +356,21 @@ test(
       await page.setValue('#exact-search', 'holiday');
       await page.waitFor("document.querySelectorAll('.dup-group').length === 1");
 
+      await page.setValue('#exact-page-size', '25');
+      await page.waitFor("document.querySelectorAll('.dup-group').length === 1");
+
+      await page.click('#exact-show-previews');
+      await page.waitFor("document.querySelectorAll('#exact-groups-list .dup-thumb-wrap img').length === 0");
+      assert.equal(await page.evaluate("window.localStorage.getItem('immichCompanion.showExactPreviews')"), 'false');
+      await page.click('#exact-groups-list [data-preview-url]');
+      await page.waitFor("!document.querySelector('#lightbox').classList.contains('hidden')");
+      await page.click('#lightbox-close');
+      await page.waitFor("document.querySelector('#lightbox').classList.contains('hidden')");
+
+      await page.click('#exact-show-previews');
+      await page.waitFor("document.querySelectorAll('#exact-groups-list .dup-thumb-wrap img').length === 2");
+      assert.equal(await page.evaluate("window.localStorage.getItem('immichCompanion.showExactPreviews')"), 'true');
+
       await page.click('.dup-thumb-wrap');
       await page.waitFor("!document.querySelector('#lightbox').classList.contains('hidden')");
       await page.click('#lightbox-close');
@@ -531,6 +546,291 @@ test(
       await page.waitFor("document.querySelector('#overview-scans').innerText.includes('cancelled')", 10_000);
       assert.equal(
         await page.evaluate("document.querySelector('#scan-resume-banner').classList.contains('hidden')"),
+        true,
+      );
+
+      assert.deepEqual(page.getDialogs(), []);
+      assert.deepEqual(page.getErrors(), []);
+    } finally {
+      if (page) {
+        await page.close();
+      }
+      await app.close();
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'browser E2E covers multi-page exact/visual pagination, incremental DOM append, video placeholder, compact persistence, in-place delete, empty states, and load error recovery',
+  { skip: !findBrowserBinary() },
+  async () => {
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-e2e-scale-'));
+    const dataDir = path.join(tempRoot, 'data');
+    const prefDir = path.join(tempRoot, 'Preferred');
+    const otherDir = path.join(tempRoot, 'Other');
+    await mkdir(prefDir, { recursive: true });
+    await mkdir(otherDir, { recursive: true });
+
+    const createdFiles = [];
+    const writePair = async (idx, isVideo) => {
+      const ext = isVideo ? '.mp4' : '.png';
+      const payload = isVideo
+        ? Buffer.concat([Buffer.from('00000018667479706d703432', 'hex'), Buffer.alloc(1200 + idx * 40, idx & 0xff)])
+        : Buffer.concat([VALID_PNG_1X1, Buffer.alloc(100 + idx * 20, idx & 0xff)]);
+      const nameA = isVideo ? `clip_${String(idx).padStart(2, '0')}.mp4` : `pic_${String(idx).padStart(2, '0')}.png`;
+      const nameB = isVideo
+        ? `clip_${String(idx).padStart(2, '0')} (1).mp4`
+        : `pic_${String(idx).padStart(2, '0')} (1).png`;
+      const fileA = path.join(prefDir, nameA);
+      const fileB = path.join(otherDir, nameB);
+      await writeFile(fileA, payload);
+      await writeFile(fileB, payload);
+      createdFiles.push({ idx, isVideo, ext, size: payload.length, fileA, fileB, nameA, nameB });
+    };
+
+    for (let i = 0; i < 65; i += 1) {
+      await writePair(i, i === 64);
+    }
+
+    const visualGroupsPayload = Array.from({ length: 58 }, (_, i) => ({
+      duplicateId: `vis-scale-${String(i).padStart(3, '0')}`,
+      suggestedKeepAssetIds: [`vis-keep-${i}`],
+      assets: [
+        {
+          id: `vis-keep-${i}`,
+          originalFileName: `pic_${String(i).padStart(2, '0')}.png`,
+          originalPath: `/mnt/pref/pic_${String(i).padStart(2, '0')}.png`,
+          libraryId: 'lib-1',
+          type: 'IMAGE',
+          isFavorite: true,
+          localDateTime: '2025-07-01T10:00:00.000Z',
+          exifInfo: { fileSizeInByte: createdFiles[i].size, exifImageWidth: 1, exifImageHeight: 1 },
+        },
+        {
+          id: `vis-extra-${i}`,
+          originalFileName: `pic_${String(i).padStart(2, '0')} (1).png`,
+          originalPath: `/mnt/other/pic_${String(i).padStart(2, '0')} (1).png`,
+          libraryId: 'lib-1',
+          type: 'IMAGE',
+          isFavorite: false,
+          localDateTime: '2025-07-01T10:00:05.000Z',
+          exifInfo: { fileSizeInByte: createdFiles[i].size, exifImageWidth: 1, exifImageHeight: 1 },
+        },
+      ],
+    }));
+
+    const mockFetch = async (url, options = {}) => {
+      const u = String(url);
+      if (u.endsWith('/api/server/ping')) {
+        return new Response(JSON.stringify({ res: 'pong' }), { status: 200 });
+      }
+      if (u.endsWith('/api/server/version')) {
+        return new Response(JSON.stringify({ major: 3, minor: 4, patch: 0 }), { status: 200 });
+      }
+      if (u.endsWith('/api/libraries') && (!options.method || options.method === 'GET')) {
+        return new Response(JSON.stringify([{ id: 'lib-1', name: 'Preferred', importPaths: ['/mnt/pref'] }]), {
+          status: 200,
+        });
+      }
+      if (u.endsWith('/api/libraries/lib-1/scan') && options.method === 'POST') {
+        return new Response(null, { status: 204 });
+      }
+      if (u.endsWith('/api/duplicates')) {
+        return new Response(JSON.stringify(visualGroupsPayload), { status: 200 });
+      }
+      if (u.includes('/api/assets/') && u.includes('/thumbnail')) {
+        return new Response(VALID_PNG_1X1, { status: 200, headers: { 'Content-Type': 'image/png' } });
+      }
+      return new Response('Not found', { status: 404 });
+    };
+
+    const app = createCompanionApp({ dataDir, fetchImpl: mockFetch });
+    const { port } = await app.start(0, '127.0.0.1');
+    const baseUrl = `http://127.0.0.1:${port}`;
+    let page = null;
+
+    try {
+      await fetch(`${baseUrl}/api/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sourceFolders: [prefDir, otherDir],
+          preferredFolders: [prefDir],
+          immichUrl: 'http://mock-immich.local',
+          immichApiKey: 'test-api-key',
+          pathMappings: [
+            { containerPrefix: '/mnt/pref', localPrefix: prefDir },
+            { containerPrefix: '/mnt/other', localPrefix: otherDir },
+          ],
+        }),
+      });
+      await fetch(`${baseUrl}/api/scan?wait=true`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'source' }),
+      });
+
+      page = await launchBrowserPage(baseUrl);
+      await page.waitFor("document.querySelector('#nav-badge-exact').innerText.trim() === '65'", 10_000);
+
+      await page.click('[data-tab="exact-duplicates"]');
+      await page.waitFor("document.querySelectorAll('#exact-groups-list .dup-group').length === 50", 10_000);
+      assert.equal(await page.evaluate("document.querySelectorAll('#exact-groups-list video').length"), 0);
+      assert.ok(
+        await page.evaluate("document.querySelector('#btn-soft-delete-all-suggested').innerText.includes('Loaded Unchecked')"),
+      );
+      assert.ok(
+        await page.evaluate("document.querySelector('#btn-exact-load-more').innerText.includes('Load 15 More (15 remaining)')"),
+      );
+
+      assert.equal(await page.evaluate("document.querySelectorAll('#exact-groups-list .video-placeholder').length"), 2);
+      await page.click('#exact-groups-list .video-placeholder');
+      await page.waitFor("!document.querySelector('#lightbox').classList.contains('hidden')");
+      assert.equal(await page.evaluate("Boolean(document.querySelector('#lightbox-body video'))"), true);
+      await page.click('#lightbox-close');
+      await page.waitFor("document.querySelector('#lightbox').classList.contains('hidden')");
+      assert.equal(await page.evaluate("document.querySelectorAll('#lightbox-body video').length"), 0);
+
+      await page.setValue('#exact-page-size', '25');
+      await page.waitFor("document.querySelectorAll('#exact-groups-list .dup-group').length === 25", 10_000);
+      assert.equal(await page.evaluate("window.localStorage.getItem('immichCompanion.exactPageSize')"), '25');
+
+      await page.click('#exact-show-previews');
+      await page.waitFor("document.querySelectorAll('#exact-groups-list .dup-thumb-wrap').length === 0", 10_000);
+      assert.ok(
+        await page.evaluate(
+          "document.querySelector('#exact-groups-list [data-preview-url]')?.getAttribute('aria-label')?.startsWith('Preview ')",
+        ),
+      );
+      await page.click('#exact-groups-list [data-preview-url]');
+      await page.waitFor("!document.querySelector('#lightbox').classList.contains('hidden')");
+      await page.click('#lightbox-close');
+      await page.waitFor("document.querySelector('#lightbox').classList.contains('hidden')");
+
+      await page.navigate(baseUrl);
+      await page.waitFor("document.querySelector('#nav-badge-exact').innerText.trim() === '65'", 10_000);
+      await page.click('[data-tab="exact-duplicates"]');
+      await page.waitFor("document.querySelectorAll('#exact-groups-list .dup-group').length === 25", 10_000);
+      assert.equal(await page.evaluate("document.querySelector('#exact-page-size').value"), '25');
+      assert.equal(await page.evaluate("document.querySelector('#exact-show-previews').checked"), false);
+      assert.equal(await page.evaluate("document.querySelectorAll('#exact-groups-list .dup-thumb-wrap').length"), 0);
+
+      await page.evaluate(`(() => {
+        const firstGroup = document.querySelector('#exact-groups-list .dup-group');
+        firstGroup.__preservedRef = true;
+        firstGroup.querySelectorAll('.exact-keep-toggle')[1].click();
+      })()`);
+      await page.waitFor("document.querySelector('#exact-groups-list .dup-group .btn-resolve-group').disabled === true");
+
+      await page.evaluate(`(() => {
+        const btn = document.getElementById('btn-exact-load-more');
+        btn.click();
+        btn.click();
+      })()`);
+      await page.waitFor("document.querySelectorAll('#exact-groups-list .dup-group').length === 50", 10_000);
+      assert.equal(
+        await page.evaluate("document.querySelector('#exact-groups-list .dup-group').__preservedRef === true"),
+        true,
+      );
+      assert.equal(
+        await page.evaluate(
+          "new Set(Array.from(document.querySelectorAll('#exact-groups-list .dup-group')).map((el) => el.dataset.sha)).size",
+        ),
+        50,
+      );
+      assert.equal(
+        await page.evaluate("document.querySelector('#exact-groups-list .dup-group .btn-resolve-group').disabled"),
+        true,
+      );
+
+      await page.click('#btn-soft-delete-all-suggested');
+      await page.waitFor("!document.querySelector('#confirm-modal').classList.contains('hidden')");
+      const bulkMsg = await page.getText('#confirm-modal-message');
+      const bulkDetail = await page.getText('#confirm-modal-detail');
+      assert.ok(bulkMsg.includes('49 of 50 loaded group(s)'));
+      assert.ok(bulkMsg.includes('15 unloaded group(s) will not be affected'));
+      assert.ok(bulkDetail.includes('…and 44 more'));
+      await page.click('#confirm-modal-cancel');
+      await page.waitFor("document.querySelector('#confirm-modal').classList.contains('hidden')");
+
+      await page.evaluate(`(() => {
+        const btn = document.querySelectorAll('#exact-groups-list .dup-group')[2].querySelector('.btn-resolve-group');
+        btn.focus();
+        btn.click();
+      })()`);
+      await page.waitFor("!document.querySelector('#confirm-modal').classList.contains('hidden')");
+      await page.click('#confirm-modal-ok');
+      await page.waitFor("document.querySelectorAll('#exact-groups-list .dup-group').length === 49", 10_000);
+      assert.equal(
+        await page.evaluate("document.activeElement !== document.body && document.activeElement !== null"),
+        true,
+      );
+      assert.equal(
+        await page.evaluate("document.querySelector('#exact-groups-list .dup-group').__preservedRef === true"),
+        true,
+      );
+      assert.equal(
+        await page.evaluate("document.querySelector('#exact-groups-list .dup-group .btn-resolve-group').disabled"),
+        true,
+      );
+
+      await page.click('#btn-exact-load-more');
+      await page.waitFor("document.querySelectorAll('#exact-groups-list .dup-group').length === 64", 10_000);
+      assert.equal(await page.evaluate("document.querySelector('#exact-pagination').classList.contains('hidden')"), true);
+
+      await page.setValue('#exact-search', 'no-such-duplicate-match-xyz');
+      await page.waitFor("document.querySelector('#exact-groups-list').innerText.includes('0 of 64')", 10_000);
+      await page.click('.btn-clear-exact-filters');
+      await page.waitFor("document.querySelectorAll('#exact-groups-list .dup-group').length === 25", 10_000);
+
+      await page.evaluate(`(() => {
+        const origFetch = window.fetch.bind(window);
+        window.__restoreFetch = origFetch;
+        window.fetch = (input, init) => {
+          if (String(input).includes('/api/duplicates/exact')) {
+            window.fetch = origFetch;
+            return Promise.resolve(new Response(JSON.stringify({ error: 'Simulated server outage' }), {
+              status: 500,
+              headers: { 'Content-Type': 'application/json' },
+            }));
+          }
+          return origFetch(input, init);
+        };
+      })()`);
+      await page.click('#btn-refresh-exact');
+      await page.waitFor("document.querySelector('#exact-groups-list').innerText.includes('Simulated server outage')", 10_000);
+      assert.equal(await page.evaluate("document.querySelector('#btn-soft-delete-all-suggested').disabled"), true);
+      assert.equal(await page.evaluate("document.querySelector('#exact-pagination').classList.contains('hidden')"), true);
+      await page.click('#exact-show-previews');
+      assert.equal(
+        await page.evaluate("document.querySelector('#exact-groups-list').innerText.includes('Simulated server outage')"),
+        true,
+      );
+
+      await page.click('[data-tab="visual-duplicates"]');
+      await page.waitFor("document.querySelectorAll('#visual-groups-list .dup-group').length === 50", 10_000);
+      assert.ok(
+        await page.evaluate("document.querySelector('#btn-visual-load-more').innerText.includes('Load 8 More (8 remaining)')"),
+      );
+      await page.evaluate("document.querySelector('#visual-groups-list .dup-group').__visRef = true");
+      await page.click('#btn-visual-load-more');
+      await page.waitFor("document.querySelectorAll('#visual-groups-list .dup-group').length === 58", 10_000);
+      assert.equal(
+        await page.evaluate("document.querySelector('#visual-groups-list .dup-group').__visRef === true"),
+        true,
+      );
+      assert.equal(await page.evaluate("document.querySelector('#visual-pagination').classList.contains('hidden')"), true);
+
+      await page.evaluate("document.querySelectorAll('#visual-groups-list .dup-group')[1].querySelector('.btn-resolve-visual').click()");
+      await page.waitFor("!document.querySelector('#confirm-modal').classList.contains('hidden')");
+      await page.click('#confirm-modal-ok');
+      await page.waitFor(
+        "document.querySelectorAll('#visual-groups-list .dup-group')[1].innerText.includes('Soft-deleted')",
+        10_000,
+      );
+      assert.equal(
+        await page.evaluate("document.querySelector('#visual-groups-list .dup-group').__visRef === true"),
         true,
       );
 

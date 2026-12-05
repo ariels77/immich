@@ -1,4 +1,7 @@
 const DISMISSED_RESUME_STORAGE_KEY = 'immichCompanion.dismissedResumeKey';
+const SHOW_EXACT_PREVIEWS_STORAGE_KEY = 'immichCompanion.showExactPreviews';
+const EXACT_PAGE_SIZE_STORAGE_KEY = 'immichCompanion.exactPageSize';
+const VALID_EXACT_PAGE_SIZES = new Set([25, 50, 100]);
 
 function loadDismissedResumeKey() {
   try {
@@ -18,6 +21,35 @@ function saveDismissedResumeKey(key) {
   } catch {}
 }
 
+function loadShowExactPreviews() {
+  try {
+    return window.localStorage.getItem(SHOW_EXACT_PREVIEWS_STORAGE_KEY) !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+function saveShowExactPreviews(enabled) {
+  try {
+    window.localStorage.setItem(SHOW_EXACT_PREVIEWS_STORAGE_KEY, enabled ? 'true' : 'false');
+  } catch {}
+}
+
+function loadExactPageSize() {
+  try {
+    const parsed = Number.parseInt(window.localStorage.getItem(EXACT_PAGE_SIZE_STORAGE_KEY) || '', 10);
+    return VALID_EXACT_PAGE_SIZES.has(parsed) ? parsed : 50;
+  } catch {
+    return 50;
+  }
+}
+
+function saveExactPageSize(size) {
+  try {
+    window.localStorage.setItem(EXACT_PAGE_SIZE_STORAGE_KEY, String(size));
+  } catch {}
+}
+
 const state = {
   activeTab: 'overview',
   config: null,
@@ -25,11 +57,20 @@ const state = {
   exactGroups: [],
   exactSummary: null,
   exactOffset: 0,
-  exactLimit: 200,
+  exactLimit: loadExactPageSize(),
+  exactLoading: false,
+  exactDeleting: false,
+  exactDeletingLabel: '',
+  exactError: null,
+  exactShowPreviews: loadShowExactPreviews(),
   exactRequestSeq: 0,
   exactSearchTimer: null,
   exactSelections: new Map(),
   visualGroups: [],
+  visualPageSize: 50,
+  visualRenderedCount: 0,
+  visualRequestSeq: 0,
+  visualDeleting: false,
   visualSelections: new Map(),
   visualDeletedPaths: new Set(),
   backupReport: null,
@@ -288,8 +329,15 @@ function closeLightbox() {
   if (lightbox.classList.contains('hidden')) {
     return;
   }
+  const bodyEl = document.getElementById('lightbox-body');
+  const videoEl = bodyEl.querySelector('video');
+  if (videoEl) {
+    videoEl.pause();
+    videoEl.removeAttribute('src');
+    videoEl.load();
+  }
   lightbox.classList.add('hidden');
-  document.getElementById('lightbox-body').innerHTML = '';
+  bodyEl.innerHTML = '';
   if (state.lastFocusedElement && typeof state.lastFocusedElement.focus === 'function') {
     state.lastFocusedElement.focus();
   }
@@ -1580,6 +1628,7 @@ function getBulkExactSelectionStats() {
   const paths = [];
   let totalBytes = 0;
   let emptyKeepGroups = 0;
+  let affectedGroups = 0;
   for (const group of state.exactGroups) {
     const keepSet = state.exactSelections.has(group.sha256)
       ? state.exactSelections.get(group.sha256)
@@ -1587,30 +1636,143 @@ function getBulkExactSelectionStats() {
     if (keepSet.size === 0) {
       emptyKeepGroups += 1;
     }
+    let groupDeleteCount = 0;
     for (const file of group.files) {
       if (!keepSet.has(file.path)) {
         paths.push(file.path);
         totalBytes += Number(file.size || 0);
+        groupDeleteCount += 1;
       }
     }
+    if (groupDeleteCount > 0) {
+      affectedGroups += 1;
+    }
   }
-  return { paths, totalBytes, emptyKeepGroups };
+  return { paths, totalBytes, emptyKeepGroups, affectedGroups };
 }
 
 function updateBulkExactButton() {
   const btn = document.getElementById('btn-soft-delete-all-suggested');
+  if (!btn) {
+    return;
+  }
+  if (state.exactDeleting) {
+    btn.disabled = true;
+    if (state.exactDeletingLabel) {
+      btn.textContent = state.exactDeletingLabel;
+    }
+    return;
+  }
   const { paths, totalBytes } = getBulkExactSelectionStats();
-  btn.disabled = paths.length === 0;
+  const filteredGroups = Number(state.exactSummary?.filteredGroups || 0);
+  const isPaginated = filteredGroups > state.exactGroups.length;
+  btn.disabled = state.exactLoading || paths.length === 0;
   btn.textContent =
     paths.length > 0
-      ? `Soft-Delete ${paths.length} Unchecked (${formatBytes(totalBytes)})`
+      ? isPaginated
+        ? `Soft-Delete ${paths.length.toLocaleString()} Loaded Unchecked (${formatBytes(totalBytes)})`
+        : `Soft-Delete ${paths.length.toLocaleString()} Unchecked (${formatBytes(totalBytes)})`
       : 'Soft-Delete Unchecked Extras';
 }
 
+function setExactResolveButtonsDisabled(disabled) {
+  document.querySelectorAll('#exact-groups-list .btn-resolve-group').forEach((btn) => {
+    if (disabled) {
+      btn.disabled = true;
+    } else {
+      const sha = btn.dataset.sha;
+      const group = state.exactGroups.find((g) => g.sha256 === sha);
+      const keepSet = state.exactSelections.get(sha) || new Set();
+      const deleteCount = group ? group.files.filter((f) => !keepSet.has(f.path)).length : 0;
+      btn.disabled = deleteCount === 0;
+    }
+  });
+}
+
+function renderExactSummaryBar() {
+  const summaryBar = document.getElementById('exact-summary-bar');
+  const summary = state.exactSummary;
+  if (!summary) {
+    if (summaryBar) {
+      summaryBar.textContent = '';
+    }
+    return;
+  }
+  const navBadge = document.getElementById('nav-badge-exact');
+  if (navBadge) {
+    navBadge.textContent = String(summary.totalGroups);
+  }
+  const totalGroups = Number(summary.totalGroups || 0);
+  const filteredGroups = Number(summary.filteredGroups || 0);
+  const isFiltered = filteredGroups !== totalGroups;
+  const filteredText = isFiltered
+    ? `${filteredGroups.toLocaleString()} matching (${totalGroups.toLocaleString()} total)`
+    : `${totalGroups.toLocaleString()} total`;
+  const extraCopies = Number(
+    isFiltered ? (summary.filteredExtraCopies ?? summary.totalExtraCopies) : summary.totalExtraCopies,
+  );
+  const reclaimable = isFiltered
+    ? (summary.filteredReclaimableBytes ?? summary.totalReclaimableBytes)
+    : summary.totalReclaimableBytes;
+  if (summaryBar) {
+    summaryBar.textContent = `Showing ${state.exactGroups.length.toLocaleString()} of ${filteredText} exact duplicate groups · ${extraCopies.toLocaleString()} extra copies · ${formatBytes(reclaimable)} reclaimable`;
+  }
+}
+
+function updateExactPaginationControls() {
+  const pagination = document.getElementById('exact-pagination');
+  const loadMoreBtn = document.getElementById('btn-exact-load-more');
+  const summary = state.exactSummary;
+  const remaining = summary ? Math.max(0, Number(summary.filteredGroups || 0) - state.exactOffset) : 0;
+  const hasMore = Boolean(summary?.hasMore && remaining > 0);
+  pagination.classList.toggle('hidden', !hasMore);
+  if (loadMoreBtn) {
+    loadMoreBtn.disabled = state.exactLoading || state.exactDeleting;
+    const nextBatch = Math.min(state.exactLimit, remaining);
+    loadMoreBtn.textContent = state.exactLoading
+      ? 'Loading…'
+      : `Load ${nextBatch.toLocaleString()} More (${remaining.toLocaleString()} remaining)`;
+  }
+}
+
+function focusFirstAppendedGroup(container, firstNewSelector, fallbackId) {
+  const targetGroup = firstNewSelector ? container.querySelector(firstNewSelector) : null;
+  const focusable =
+    targetGroup?.querySelector('button:not([disabled]), input:not([disabled])') ||
+    document.getElementById(fallbackId);
+  if (focusable && typeof focusable.focus === 'function') {
+    focusable.focus();
+  }
+}
+
 async function loadExactDuplicates(append = false) {
-  const reqId = ++state.exactRequestSeq;
+  if (append && (state.exactLoading || state.exactDeleting)) {
+    return;
+  }
   if (!append) {
+    clearTimeout(state.exactSearchTimer);
+    state.exactGroups = [];
+    state.exactSummary = null;
     state.exactOffset = 0;
+    state.exactError = null;
+    state.exactSelections.clear();
+  }
+  const reqId = ++state.exactRequestSeq;
+  const nextOffset = append ? state.exactOffset : 0;
+  const paginationEl = document.getElementById('exact-pagination');
+  const paginationHadFocus = append && Boolean(paginationEl && paginationEl.contains(document.activeElement));
+  state.exactLoading = true;
+  const refreshBtn = document.getElementById('btn-refresh-exact');
+  if (refreshBtn) {
+    refreshBtn.disabled = true;
+  }
+  updateBulkExactButton();
+  updateExactPaginationControls();
+
+  if (!append) {
+    document.getElementById('exact-summary-bar').textContent = 'Loading exact duplicate groups...';
+    document.getElementById('exact-groups-list').innerHTML =
+      '<div class="card empty-state">Loading duplicate groups...</div>';
   }
 
   const params = new URLSearchParams({
@@ -1619,7 +1781,7 @@ async function loadExactDuplicates(append = false) {
     onlyWithPreferred: String(document.getElementById('exact-only-preferred').checked),
     onlyCrossFolder: String(document.getElementById('exact-only-cross').checked),
     limit: String(state.exactLimit),
-    offset: String(state.exactOffset),
+    offset: String(nextOffset),
   });
 
   try {
@@ -1628,118 +1790,344 @@ async function loadExactDuplicates(append = false) {
       return;
     }
 
+    state.exactError = null;
     state.exactSummary = data.summary;
+    const newGroups = Array.isArray(data.groups) ? data.groups : [];
+    state.exactOffset = nextOffset + newGroups.length;
+    let firstAppendedSha = null;
     if (append) {
-      state.exactGroups = [...state.exactGroups, ...data.groups];
+      const existingShas = new Set(state.exactGroups.map((g) => g.sha256));
+      const uniqueNewGroups = newGroups.filter((g) => !existingShas.has(g.sha256));
+      firstAppendedSha = uniqueNewGroups[0]?.sha256 || null;
+      state.exactGroups = [...state.exactGroups, ...uniqueNewGroups];
+      for (const group of uniqueNewGroups) {
+        if (!state.exactSelections.has(group.sha256)) {
+          state.exactSelections.set(group.sha256, new Set([group.suggestedKeepPath]));
+        }
+      }
+      renderExactGroups({ append: true, newGroups: uniqueNewGroups });
     } else {
-      state.exactGroups = data.groups;
+      state.exactGroups = newGroups;
       state.exactSelections.clear();
-    }
-
-    for (const group of data.groups) {
-      if (!state.exactSelections.has(group.sha256)) {
+      for (const group of newGroups) {
         state.exactSelections.set(group.sha256, new Set([group.suggestedKeepPath]));
       }
+      renderExactGroups({ append: false });
     }
 
-    document.getElementById('nav-badge-exact').textContent = String(data.summary.totalGroups);
-    const isFiltered = data.summary.filteredGroups !== data.summary.totalGroups;
-    const filteredText = isFiltered
-      ? `${data.summary.filteredGroups} matching (${data.summary.totalGroups} total)`
-      : `${data.summary.totalGroups} total`;
-    const extraCopies = isFiltered ? (data.summary.filteredExtraCopies ?? data.summary.totalExtraCopies) : data.summary.totalExtraCopies;
-    const reclaimable = isFiltered
-      ? (data.summary.filteredReclaimableBytes ?? data.summary.totalReclaimableBytes)
-      : data.summary.totalReclaimableBytes;
-    document.getElementById('exact-summary-bar').textContent =
-      `Showing ${state.exactGroups.length} of ${filteredText} exact duplicate groups · ${extraCopies} extra copies · ${formatBytes(reclaimable)} reclaimable`;
-
-    const pagination = document.getElementById('exact-pagination');
-    pagination.classList.toggle('hidden', !data.summary.hasMore);
-
-    renderExactGroups();
+    renderExactSummaryBar();
+    const remainingAfter = Math.max(0, Number(data.summary.filteredGroups || 0) - state.exactOffset);
+    if (paginationHadFocus && (!data.summary.hasMore || remainingAfter <= 0)) {
+      const container = document.getElementById('exact-groups-list');
+      const selector = firstAppendedSha ? `.dup-group[data-sha="${CSS.escape(firstAppendedSha)}"]` : '';
+      focusFirstAppendedGroup(container, selector, 'btn-refresh-exact');
+    }
   } catch (error) {
     if (reqId === state.exactRequestSeq) {
+      if (!append) {
+        state.exactError = error.message || 'Unknown error';
+        state.exactGroups = [];
+        state.exactSummary = null;
+        state.exactOffset = 0;
+        state.exactSelections.clear();
+        document.getElementById('exact-summary-bar').textContent = '';
+        document.getElementById('exact-groups-list').innerHTML =
+          `<div class="card empty-state">Could not load exact duplicates: ${escapeHtml(error.message)}</div>`;
+      }
       showToast(error.message);
+    }
+  } finally {
+    if (reqId === state.exactRequestSeq) {
+      state.exactLoading = false;
+      if (refreshBtn) {
+        refreshBtn.disabled = false;
+      }
+      updateBulkExactButton();
+      updateExactPaginationControls();
     }
   }
 }
 
-function renderExactGroups() {
+function renderExactGroupHtml(group) {
+  const keepSet = state.exactSelections.get(group.sha256) || new Set();
+  const deleteCount = group.files.filter((f) => !keepSet.has(f.path)).length;
+  const showPreviews = state.exactShowPreviews;
+  return `
+    <div class="dup-group" data-sha="${escapeHtml(group.sha256)}">
+      <div class="dup-group-header">
+        <div>
+          <strong>${group.count} identical copies</strong>
+          <span class="muted"> · ${formatBytes(group.fileSize)} each · ${formatBytes(group.reclaimableBytes)} reclaimable · SHA-256 <code>${escapeHtml(group.sha256.slice(0, 12))}</code></span>
+        </div>
+        <button type="button" class="btn btn-danger btn-sm btn-resolve-group" data-sha="${escapeHtml(group.sha256)}" ${deleteCount === 0 || state.exactDeleting ? 'disabled' : ''}>
+          Soft-Delete ${deleteCount} Unchecked
+        </button>
+      </div>
+      <div class="dup-cards-grid">
+        ${group.files
+          .map((file) => {
+            const isKeep = keepSet.has(file.path);
+            const pUrl = previewUrl(file.path);
+            const parts = splitFilePath(file.path);
+            let mediaHeader = '';
+            if (showPreviews) {
+              if (file.previewable && file.mediaType === 'video') {
+                mediaHeader = `<button type="button" class="dup-thumb-wrap video-placeholder" data-preview-url="${escapeHtml(pUrl)}" data-preview-title="${escapeHtml(file.path)}" data-preview-video="true" aria-label="Preview video ${escapeHtml(file.fileName)}">
+                  <span class="dup-video-play" aria-hidden="true">▶</span>
+                  <span class="muted">Click to preview video</span>
+                  <span class="chip-video">VIDEO</span>
+                  ${file.isPreferred ? `<span class="chip-pref">Preferred #${Number(file.preferredRank)}</span>` : ''}
+                  <span class="dup-state-chip ${isKeep ? 'chip-keep' : 'chip-delete'}">${isKeep ? 'KEEP' : 'SOFT DELETE'}</span>
+                </button>`;
+              } else if (file.previewable) {
+                mediaHeader = `<button type="button" class="dup-thumb-wrap" data-preview-url="${escapeHtml(pUrl)}" data-preview-title="${escapeHtml(file.path)}" data-preview-video="false" aria-label="Preview ${escapeHtml(file.fileName)}">
+                  <img src="${escapeHtml(pUrl)}" loading="lazy" decoding="async" alt="${escapeHtml(file.fileName)}" />
+                  ${file.isPreferred ? `<span class="chip-pref">Preferred #${Number(file.preferredRank)}</span>` : ''}
+                  <span class="dup-state-chip ${isKeep ? 'chip-keep' : 'chip-delete'}">${isKeep ? 'KEEP' : 'SOFT DELETE'}</span>
+                </button>`;
+              } else {
+                mediaHeader = `<div class="dup-thumb-wrap non-previewable">
+                  <span class="pill pill-blue">${escapeHtml(file.ext.toUpperCase() || 'MEDIA')}</span>
+                  <span class="muted">Browser preview unavailable</span>
+                  ${file.isPreferred ? `<span class="chip-pref">Preferred #${Number(file.preferredRank)}</span>` : ''}
+                  <span class="dup-state-chip ${isKeep ? 'chip-keep' : 'chip-delete'}">${isKeep ? 'KEEP' : 'SOFT DELETE'}</span>
+                </div>`;
+              }
+            } else {
+              mediaHeader = `<div class="dup-card-compact-head">
+                <div class="dup-pills">
+                  ${file.isPreferred ? `<span class="pill pill-blue">Preferred #${Number(file.preferredRank)}</span>` : ''}
+                  ${file.mediaType === 'video' ? '<span class="pill pill-blue">VIDEO</span>' : ''}
+                </div>
+                <span class="dup-state-chip ${isKeep ? 'chip-keep' : 'chip-delete'}">${isKeep ? 'KEEP' : 'SOFT DELETE'}</span>
+              </div>`;
+            }
+
+            const compactPreviewBtn =
+              !showPreviews && file.previewable
+                ? `<button type="button" class="btn btn-ghost btn-xs" data-preview-url="${escapeHtml(pUrl)}" data-preview-title="${escapeHtml(file.path)}" data-preview-video="${file.mediaType === 'video'}" aria-label="Preview ${file.mediaType === 'video' ? 'video ' : ''}${escapeHtml(file.fileName)}">Preview</button>`
+                : '';
+
+            return `
+              <div class="dup-card ${isKeep ? 'state-keep' : 'state-delete'}" data-card-path="${escapeHtml(file.path)}">
+                ${mediaHeader}
+                <div class="dup-card-body">
+                  <div class="dup-filename">${escapeHtml(parts.name)}</div>
+                  <div class="dup-path mono">${escapeHtml(parts.dir || file.path)}</div>
+                  <div class="dup-meta">
+                    <span>${formatBytes(file.size)}</span>
+                    <span>${escapeHtml(formatDate(file.mtimeMs))}</span>
+                  </div>
+                  ${file.keepReason ? `<div class="muted">Suggested: ${escapeHtml(file.keepReason)}</div>` : ''}
+                </div>
+                <div class="dup-card-footer">
+                  <label class="checkbox-label">
+                    <input type="checkbox" class="exact-keep-toggle" data-sha="${escapeHtml(group.sha256)}" data-path="${escapeHtml(file.path)}" ${isKeep ? 'checked' : ''} />
+                    <span>Keep this file</span>
+                  </label>
+                  <div class="dup-card-compact-actions">
+                    ${compactPreviewBtn}
+                    <button type="button" class="btn btn-ghost btn-xs btn-copy-path" data-copy-path="${escapeHtml(file.path)}">Copy Path</button>
+                  </div>
+                </div>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+    </div>
+  `;
+}
+
+function buildExactEmptyStateHtml() {
+  const onlyPreferred = Boolean(document.getElementById('exact-only-preferred')?.checked);
+  const preferredCount = state.config?.preferredFolders?.length || 0;
+  const totalGroups = Number(state.exactSummary?.totalGroups || 0);
+  if (onlyPreferred && preferredCount === 0) {
+    return `<div class="card empty-state">
+      <div>No preferred folders are configured yet, so "Has copy in preferred folder" matched 0 groups.</div>
+      <div class="empty-state-actions">
+        <button type="button" class="btn btn-primary btn-sm" data-goto="settings">Configure Preferred Folders</button>
+        <button type="button" class="btn btn-secondary btn-sm btn-clear-exact-filters">Clear Filters</button>
+      </div>
+    </div>`;
+  }
+  if (totalGroups > 0) {
+    return `<div class="card empty-state">
+      <div>0 of ${totalGroups.toLocaleString()} exact duplicate group(s) match your current filters.</div>
+      <div class="empty-state-actions">
+        <button type="button" class="btn btn-secondary btn-sm btn-clear-exact-filters">Clear Filters</button>
+      </div>
+    </div>`;
+  }
+  return '<div class="card empty-state">No exact byte-duplicate groups found. Run a PC folder scan if you have not yet indexed your files.</div>';
+}
+
+function renderExactGroups({ append = false, newGroups = [] } = {}) {
   const container = document.getElementById('exact-groups-list');
   updateBulkExactButton();
 
   if (state.exactGroups.length === 0) {
-    container.innerHTML =
-      '<div class="card empty-state">No exact byte-duplicate groups match the current filters. Run a PC folder scan if you have not yet indexed your files.</div>';
+    container.innerHTML = buildExactEmptyStateHtml();
     return;
   }
 
-  container.innerHTML = state.exactGroups
-    .map((group) => {
-      const keepSet = state.exactSelections.get(group.sha256) || new Set();
-      const deleteCount = group.files.filter((f) => !keepSet.has(f.path)).length;
-      return `
-        <div class="dup-group" data-sha="${escapeHtml(group.sha256)}">
-          <div class="dup-group-header">
-            <div>
-              <strong>${group.count} identical copies</strong>
-              <span class="muted"> · ${formatBytes(group.fileSize)} each · ${formatBytes(group.reclaimableBytes)} reclaimable · SHA-256 <code>${escapeHtml(group.sha256.slice(0, 12))}</code></span>
-            </div>
-            <button type="button" class="btn btn-danger btn-sm btn-resolve-group" data-sha="${escapeHtml(group.sha256)}" ${deleteCount === 0 ? 'disabled' : ''}>
-              Soft-Delete ${deleteCount} Unchecked
-            </button>
-          </div>
-          <div class="dup-cards-grid">
-            ${group.files
-              .map((file) => {
-                const isKeep = keepSet.has(file.path);
-                const pUrl = previewUrl(file.path);
-                const parts = splitFilePath(file.path);
-                const thumbArea = file.previewable
-                  ? `<button type="button" class="dup-thumb-wrap" data-preview-url="${escapeHtml(pUrl)}" data-preview-title="${escapeHtml(file.path)}" data-preview-video="${file.mediaType === 'video'}" aria-label="Preview ${escapeHtml(file.fileName)}">
-                      ${
-                        file.mediaType === 'video'
-                          ? `<video src="${escapeHtml(pUrl)}" muted preload="metadata"></video><span class="chip-video">VIDEO</span>`
-                          : `<img src="${escapeHtml(pUrl)}" loading="lazy" alt="${escapeHtml(file.fileName)}" />`
-                      }
-                      ${file.isPreferred ? `<span class="chip-pref">Preferred #${Number(file.preferredRank)}</span>` : ''}
-                      <span class="dup-state-chip ${isKeep ? 'chip-keep' : 'chip-delete'}">${isKeep ? 'KEEP' : 'SOFT DELETE'}</span>
-                    </button>`
-                  : `<div class="dup-thumb-wrap non-previewable">
-                      <span class="pill pill-blue">${escapeHtml(file.ext.toUpperCase() || 'MEDIA')}</span>
-                      <span class="muted">Browser preview unavailable</span>
-                      ${file.isPreferred ? `<span class="chip-pref">Preferred #${Number(file.preferredRank)}</span>` : ''}
-                      <span class="dup-state-chip ${isKeep ? 'chip-keep' : 'chip-delete'}">${isKeep ? 'KEEP' : 'SOFT DELETE'}</span>
-                    </div>`;
-                return `
-                  <div class="dup-card ${isKeep ? 'state-keep' : 'state-delete'}" data-card-path="${escapeHtml(file.path)}">
-                    ${thumbArea}
-                    <div class="dup-card-body">
-                      <div class="dup-filename">${escapeHtml(parts.name)}</div>
-                      <div class="dup-path mono">${escapeHtml(parts.dir || file.path)}</div>
-                      <div class="dup-meta">
-                        <span>${formatBytes(file.size)}</span>
-                        <span>${escapeHtml(formatDate(file.mtimeMs))}</span>
-                      </div>
-                      ${file.keepReason ? `<div class="muted">Suggested: ${escapeHtml(file.keepReason)}</div>` : ''}
-                    </div>
-                    <div class="dup-card-footer">
-                      <label class="checkbox-label">
-                        <input type="checkbox" class="exact-keep-toggle" data-sha="${escapeHtml(group.sha256)}" data-path="${escapeHtml(file.path)}" ${isKeep ? 'checked' : ''} />
-                        <span>Keep this file</span>
-                      </label>
-                      <button type="button" class="btn btn-ghost btn-xs btn-copy-path" data-copy-path="${escapeHtml(file.path)}">Copy Path</button>
-                    </div>
-                  </div>
-                `;
-              })
-              .join('')}
-          </div>
-        </div>
-      `;
-    })
-    .join('');
+  if (append) {
+    if (newGroups.length > 0) {
+      container.insertAdjacentHTML('beforeend', newGroups.map(renderExactGroupHtml).join(''));
+    }
+    return;
+  }
+
+  container.innerHTML = state.exactGroups.map(renderExactGroupHtml).join('');
+}
+
+function sortsAfterGroup(candidate, reference) {
+  if (candidate.reclaimableBytes !== reference.reclaimableBytes) {
+    return candidate.reclaimableBytes < reference.reclaimableBytes;
+  }
+  if (candidate.count !== reference.count) {
+    return candidate.count < reference.count;
+  }
+  return candidate.sha256 > reference.sha256;
+}
+
+async function applyExactGroupSoftDeleteInPlace(sha, deletedPaths, { restoreFocus = false } = {}) {
+  const deletedSet = new Set(deletedPaths);
+  if (deletedSet.size === 0) {
+    return;
+  }
+  const groupIdx = state.exactGroups.findIndex((g) => g.sha256 === sha);
+  if (groupIdx === -1) {
+    return;
+  }
+  const group = state.exactGroups[groupIdx];
+  const oldCount = group.files.length;
+  const oldExtra = Math.max(0, oldCount - 1);
+  const oldReclaimable = Number(group.fileSize || 0) * oldExtra;
+  const remainingFiles = group.files.filter((f) => !deletedSet.has(f.path));
+  const keepSet = state.exactSelections.get(sha) || new Set();
+  for (const deletedPath of deletedSet) {
+    keepSet.delete(deletedPath);
+  }
+
+  const container = document.getElementById('exact-groups-list');
+  const groupEl = container?.querySelector(`.dup-group[data-sha="${CSS.escape(sha)}"]`) || null;
+  const hadFocus = restoreFocus || Boolean(groupEl && groupEl.contains(document.activeElement));
+  const summary = state.exactSummary;
+
+  const isWin32 = state.meta?.platform === 'win32';
+  const distinctDirs = new Set(
+    remainingFiles.map((f) => {
+      const dir = splitFilePath(f.path).dir;
+      return isWin32 ? dir.toLowerCase() : dir;
+    }),
+  );
+  const activeOnlyPreferred = Boolean(document.getElementById('exact-only-preferred')?.checked);
+  const activeOnlyCross = Boolean(document.getElementById('exact-only-cross')?.checked);
+  const activeMediaType = document.getElementById('exact-media-type')?.value || 'all';
+  const activeSearch = String(document.getElementById('exact-search')?.value || '').trim().toLowerCase();
+  const matchesSearch =
+    !activeSearch ||
+    sha.startsWith(activeSearch) ||
+    remainingFiles.some((f) => String(f.path || '').toLowerCase().includes(activeSearch));
+  const stillMatchesFilters =
+    matchesSearch &&
+    (!activeOnlyPreferred || remainingFiles.some((f) => f.isPreferred)) &&
+    (!activeOnlyCross || distinctDirs.size > 1) &&
+    (activeMediaType === 'all' || remainingFiles.some((f) => f.mediaType === activeMediaType));
+
+  if (remainingFiles.length < 2) {
+    const neighborTarget =
+      groupEl?.nextElementSibling?.querySelector('.btn-resolve-group:not([disabled]), input:not([disabled])') ||
+      groupEl?.previousElementSibling?.querySelector('.btn-resolve-group:not([disabled]), input:not([disabled])') ||
+      document.getElementById('btn-refresh-exact');
+    state.exactGroups.splice(groupIdx, 1);
+    state.exactSelections.delete(sha);
+    state.exactOffset = Math.max(0, state.exactOffset - 1);
+    if (groupEl) {
+      groupEl.remove();
+    }
+    if (summary) {
+      summary.totalGroups = Math.max(0, Number(summary.totalGroups || 0) - 1);
+      summary.filteredGroups = Math.max(0, Number(summary.filteredGroups || 0) - 1);
+      summary.totalExtraCopies = Math.max(0, Number(summary.totalExtraCopies || 0) - oldExtra);
+      summary.filteredExtraCopies = Math.max(0, Number(summary.filteredExtraCopies || 0) - oldExtra);
+      summary.totalReclaimableBytes = Math.max(0, Number(summary.totalReclaimableBytes || 0) - oldReclaimable);
+      summary.filteredReclaimableBytes = Math.max(0, Number(summary.filteredReclaimableBytes || 0) - oldReclaimable);
+      summary.hasMore = state.exactOffset < summary.filteredGroups;
+    }
+    if (hadFocus && neighborTarget && typeof neighborTarget.focus === 'function') {
+      neighborTarget.focus();
+    }
+  } else {
+    const lastLoadedGroup = state.exactGroups[state.exactGroups.length - 1];
+    group.files = remainingFiles;
+    group.count = remainingFiles.length;
+    const newExtra = group.count - 1;
+    group.reclaimableBytes = Number(group.fileSize || 0) * newExtra;
+    group.spansMultipleFolders = distinctDirs.size > 1;
+    const deltaExtra = Math.max(0, oldExtra - newExtra);
+    const deltaBytes = Math.max(0, oldReclaimable - group.reclaimableBytes);
+    if (summary) {
+      summary.totalExtraCopies = Math.max(0, Number(summary.totalExtraCopies || 0) - deltaExtra);
+      summary.totalReclaimableBytes = Math.max(0, Number(summary.totalReclaimableBytes || 0) - deltaBytes);
+    }
+    if (stillMatchesFilters) {
+      if (summary?.hasMore && lastLoadedGroup && lastLoadedGroup !== group && sortsAfterGroup(group, lastLoadedGroup)) {
+        state.exactOffset = Math.max(0, state.exactOffset - 1);
+      }
+      if (summary) {
+        summary.filteredExtraCopies = Math.max(0, Number(summary.filteredExtraCopies || 0) - deltaExtra);
+        summary.filteredReclaimableBytes = Math.max(0, Number(summary.filteredReclaimableBytes || 0) - deltaBytes);
+        summary.hasMore = state.exactOffset < summary.filteredGroups;
+      }
+      if (groupEl) {
+        groupEl.outerHTML = renderExactGroupHtml(group);
+        if (hadFocus) {
+          const updatedEl = container?.querySelector(`.dup-group[data-sha="${CSS.escape(sha)}"]`);
+          const focusEl =
+            updatedEl?.querySelector('.btn-resolve-group:not([disabled]), input:not([disabled])') ||
+            document.getElementById('btn-refresh-exact');
+          if (focusEl && typeof focusEl.focus === 'function') {
+            focusEl.focus();
+          }
+        }
+      }
+    } else {
+      const neighborTarget =
+        groupEl?.nextElementSibling?.querySelector('.btn-resolve-group:not([disabled]), input:not([disabled])') ||
+        groupEl?.previousElementSibling?.querySelector('.btn-resolve-group:not([disabled]), input:not([disabled])') ||
+        document.getElementById('btn-refresh-exact');
+      state.exactGroups.splice(groupIdx, 1);
+      state.exactSelections.delete(sha);
+      state.exactOffset = Math.max(0, state.exactOffset - 1);
+      if (groupEl) {
+        groupEl.remove();
+      }
+      if (summary) {
+        summary.filteredGroups = Math.max(0, Number(summary.filteredGroups || 0) - 1);
+        summary.filteredExtraCopies = Math.max(0, Number(summary.filteredExtraCopies || 0) - oldExtra);
+        summary.filteredReclaimableBytes = Math.max(0, Number(summary.filteredReclaimableBytes || 0) - oldReclaimable);
+        summary.hasMore = state.exactOffset < summary.filteredGroups;
+      }
+      if (hadFocus && neighborTarget && typeof neighborTarget.focus === 'function') {
+        neighborTarget.focus();
+      }
+    }
+  }
+
+  renderExactSummaryBar();
+  updateBulkExactButton();
+  updateExactPaginationControls();
+
+  if (state.exactGroups.length === 0) {
+    if (summary?.hasMore) {
+      await loadExactDuplicates(false);
+    } else {
+      renderExactGroups({ append: false });
+    }
+  }
 }
 
 function updateExactCardStateInPlace(checkbox) {
@@ -1762,7 +2150,7 @@ function updateExactCardStateInPlace(checkbox) {
     const deleteCount = group.files.filter((f) => !keepSet.has(f.path)).length;
     const btn = groupEl.querySelector('.btn-resolve-group');
     if (btn) {
-      btn.disabled = deleteCount === 0;
+      btn.disabled = deleteCount === 0 || state.exactDeleting;
       btn.textContent = `Soft-Delete ${deleteCount} Unchecked`;
     }
   }
@@ -1791,7 +2179,7 @@ function updateVisualCardStateInPlace(checkbox) {
     ).length;
     const btn = groupEl.querySelector('.btn-resolve-visual');
     if (btn) {
-      btn.disabled = softDeletableCount === 0;
+      btn.disabled = softDeletableCount === 0 || state.visualDeleting;
       btn.textContent = `Soft-Delete ${softDeletableCount} Mapped Local File(s)`;
     }
   }
@@ -1835,15 +2223,37 @@ async function performSoftDelete(paths, reason) {
 }
 
 async function loadVisualDuplicates() {
+  const reqId = ++state.visualRequestSeq;
   const container = document.getElementById('visual-groups-list');
+  const summaryBar = document.getElementById('visual-summary-bar');
+  const pagination = document.getElementById('visual-pagination');
+  const refreshBtn = document.getElementById('btn-refresh-visual');
+  if (refreshBtn) {
+    refreshBtn.disabled = true;
+  }
+  if (summaryBar) {
+    summaryBar.textContent = 'Loading ML visual duplicate groups...';
+  }
+  if (pagination) {
+    pagination.classList.add('hidden');
+  }
   container.innerHTML = '<div class="card empty-state">Loading ML visual duplicates from Immich...</div>';
   try {
     const data = await api('/api/duplicates/visual');
+    if (reqId !== state.visualRequestSeq) {
+      return;
+    }
     if (!data.configured) {
+      state.visualGroups = [];
+      state.visualRenderedCount = 0;
+      if (summaryBar) {
+        summaryBar.textContent = '';
+      }
       container.innerHTML = `<div class="card empty-state">${escapeHtml(data.message)}</div>`;
       return;
     }
     state.visualGroups = data.groups || [];
+    state.visualRenderedCount = 0;
     state.visualDeletedPaths.clear();
     state.visualSelections.clear();
     for (const group of state.visualGroups) {
@@ -1854,109 +2264,165 @@ async function loadVisualDuplicates() {
       state.visualSelections.set(group.duplicateId, keepIds);
     }
     document.getElementById('nav-badge-visual').textContent = String(state.visualGroups.length);
-    renderVisualGroups();
+    renderVisualGroups({ reset: true });
   } catch (error) {
-    container.innerHTML = `<div class="card empty-state">Could not load visual duplicates from Immich: ${escapeHtml(error.message)}</div>`;
+    if (reqId === state.visualRequestSeq) {
+      state.visualGroups = [];
+      state.visualRenderedCount = 0;
+      if (summaryBar) {
+        summaryBar.textContent = '';
+      }
+      container.innerHTML = `<div class="card empty-state">Could not load visual duplicates from Immich: ${escapeHtml(error.message)}</div>`;
+    }
+  } finally {
+    if (reqId === state.visualRequestSeq && refreshBtn) {
+      refreshBtn.disabled = false;
+    }
   }
 }
 
-function renderVisualGroups() {
+function renderVisualGroupHtml(group) {
+  const keepSet = state.visualSelections.get(group.duplicateId) || new Set();
+  const softDeletablePaths = group.assets
+    .filter((asset) => !keepSet.has(asset.id) && asset.localPath && !state.visualDeletedPaths.has(asset.localPath))
+    .map((asset) => asset.localPath);
+
+  return `
+    <div class="dup-group" data-group-id="${escapeHtml(group.duplicateId)}">
+      <div class="dup-group-header">
+        <div>
+          <strong>${group.assets.length} visually similar assets</strong>
+          <span class="muted"> · Group ${escapeHtml(group.duplicateId.slice(0, 8))}</span>
+        </div>
+        <button type="button" class="btn btn-danger btn-sm btn-resolve-visual" data-group-id="${escapeHtml(group.duplicateId)}" ${softDeletablePaths.length === 0 || state.visualDeleting ? 'disabled' : ''}>
+          Soft-Delete ${softDeletablePaths.length} Mapped Local File(s)
+        </button>
+      </div>
+      <div class="dup-cards-grid">
+        ${group.assets
+          .map((asset) => {
+            const isDeleted = Boolean(asset.localPath && state.visualDeletedPaths.has(asset.localPath));
+            const isKeep = keepSet.has(asset.id);
+            const thumbUrl = `/api/immich/thumbnail/${encodeURIComponent(asset.id)}`;
+            const isVideoAsset = String(asset.type || '').toUpperCase() === 'VIDEO';
+            const lightboxUrl =
+              asset.localPath && asset.localPreviewable
+                ? previewUrl(asset.localPath)
+                : `/api/immich/thumbnail/${encodeURIComponent(asset.id)}?size=preview`;
+            const lightboxIsVideo = Boolean(asset.localPath && asset.localPreviewable && isVideoAsset);
+            const widthNum = Number(asset.width);
+            const heightNum = Number(asset.height);
+            const dims =
+              Number.isFinite(widthNum) && widthNum > 0 && Number.isFinite(heightNum) && heightNum > 0
+                ? `${widthNum}×${heightNum}`
+                : '-';
+            const camera = [asset.make, asset.model].filter(Boolean).join(' ');
+            const displayPath = asset.localPath || asset.originalPath || '';
+            const parts = splitFilePath(displayPath);
+            const cardStateClass = isDeleted ? 'state-deleted' : isKeep ? 'state-keep' : 'state-delete';
+            const chipClass = isDeleted ? 'chip-deleted' : isKeep ? 'chip-keep' : 'chip-delete';
+            const chipText = isDeleted ? 'SOFT-DELETED' : isKeep ? 'KEEP' : 'SOFT DELETE';
+
+            return `
+              <div class="dup-card ${cardStateClass}">
+                <button type="button" class="dup-thumb-wrap" data-preview-url="${escapeHtml(lightboxUrl)}" data-preview-title="${escapeHtml(displayPath)}" data-preview-video="${lightboxIsVideo}" aria-label="Preview ${escapeHtml(asset.originalFileName)}">
+                  <img src="${escapeHtml(thumbUrl)}" loading="lazy" decoding="async" alt="${escapeHtml(asset.originalFileName)}" />
+                  ${asset.isPreferred ? '<span class="chip-pref">Preferred Folder</span>' : ''}
+                  ${asset.isFavorite ? '<span class="chip-fav">★ Favorite</span>' : ''}
+                  ${isVideoAsset ? '<span class="chip-video">VIDEO</span>' : ''}
+                  <span class="dup-state-chip ${chipClass}">${chipText}</span>
+                </button>
+                <div class="dup-card-body">
+                  <div class="dup-filename">${escapeHtml(parts.name || asset.originalFileName)}</div>
+                  <div class="dup-path mono">${escapeHtml(parts.dir || displayPath)}</div>
+                  <div class="dup-pills">
+                    ${
+                      isDeleted
+                        ? '<span class="pill pill-yellow">Soft-deleted — awaiting Immich rescan</span>'
+                        : asset.localPath
+                          ? '<span class="pill pill-green">Mapped to Windows</span>'
+                          : '<span class="pill pill-yellow">Unmapped path — add mapping in Settings</span>'
+                    }
+                    ${camera ? `<span class="pill pill-blue">${escapeHtml(camera)}</span>` : ''}
+                  </div>
+                  <div class="dup-meta">
+                    <span>${formatBytes(asset.fileSizeInByte)} · ${escapeHtml(dims)}</span>
+                    <span>${escapeHtml(formatDate(asset.localDateTime))}</span>
+                  </div>
+                </div>
+                <div class="dup-card-footer">
+                  <label class="checkbox-label">
+                    <input type="checkbox" class="visual-keep-toggle" data-group-id="${escapeHtml(group.duplicateId)}" data-asset-id="${escapeHtml(asset.id)}" ${isKeep ? 'checked' : ''} ${isDeleted ? 'disabled' : ''} />
+                    <span>Keep this asset</span>
+                  </label>
+                  ${
+                    asset.localPath
+                      ? `<button type="button" class="btn btn-ghost btn-xs btn-copy-path" data-copy-path="${escapeHtml(asset.localPath)}">Copy Path</button>`
+                      : ''
+                  }
+                </div>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+    </div>
+  `;
+}
+
+function updateVisualPaginationControls() {
+  const summaryBar = document.getElementById('visual-summary-bar');
+  const pagination = document.getElementById('visual-pagination');
+  const loadMoreBtn = document.getElementById('btn-visual-load-more');
+  const total = state.visualGroups.length;
+  const shown = Math.min(state.visualRenderedCount, total);
+  const remaining = Math.max(0, total - shown);
+  if (summaryBar) {
+    summaryBar.textContent =
+      total > 0 ? `Showing ${shown.toLocaleString()} of ${total.toLocaleString()} visual duplicate groups` : '';
+  }
+  if (pagination) {
+    pagination.classList.toggle('hidden', remaining === 0);
+  }
+  if (loadMoreBtn && remaining > 0) {
+    const nextBatch = Math.min(state.visualPageSize, remaining);
+    loadMoreBtn.textContent = `Load ${nextBatch.toLocaleString()} More (${remaining.toLocaleString()} remaining)`;
+  }
+}
+
+function renderVisualGroups({ append = false, reset = false } = {}) {
   const container = document.getElementById('visual-groups-list');
   if (state.visualGroups.length === 0) {
+    state.visualRenderedCount = 0;
+    updateVisualPaginationControls();
     container.innerHTML = '<div class="card empty-state">No visual duplicates reported by Immich.</div>';
     return;
   }
 
-  container.innerHTML = state.visualGroups
-    .map((group) => {
-      const keepSet = state.visualSelections.get(group.duplicateId) || new Set();
-      const softDeletablePaths = group.assets
-        .filter((asset) => !keepSet.has(asset.id) && asset.localPath && !state.visualDeletedPaths.has(asset.localPath))
-        .map((asset) => asset.localPath);
+  if (append) {
+    const paginationEl = document.getElementById('visual-pagination');
+    const paginationHadFocus = Boolean(paginationEl && paginationEl.contains(document.activeElement));
+    const start = state.visualRenderedCount;
+    const end = Math.min(state.visualGroups.length, start + state.visualPageSize);
+    const slice = state.visualGroups.slice(start, end);
+    if (slice.length > 0) {
+      container.insertAdjacentHTML('beforeend', slice.map(renderVisualGroupHtml).join(''));
+      state.visualRenderedCount = end;
+    }
+    updateVisualPaginationControls();
+    if (paginationHadFocus && state.visualRenderedCount >= state.visualGroups.length && slice[0]) {
+      const selector = `.dup-group[data-group-id="${CSS.escape(slice[0].duplicateId)}"]`;
+      focusFirstAppendedGroup(container, selector, 'btn-refresh-visual');
+    }
+    return;
+  }
 
-      return `
-        <div class="dup-group" data-group-id="${escapeHtml(group.duplicateId)}">
-          <div class="dup-group-header">
-            <div>
-              <strong>${group.assets.length} visually similar assets</strong>
-              <span class="muted"> · Group ${escapeHtml(group.duplicateId.slice(0, 8))}</span>
-            </div>
-            <button type="button" class="btn btn-danger btn-sm btn-resolve-visual" data-group-id="${escapeHtml(group.duplicateId)}" ${softDeletablePaths.length === 0 ? 'disabled' : ''}>
-              Soft-Delete ${softDeletablePaths.length} Mapped Local File(s)
-            </button>
-          </div>
-          <div class="dup-cards-grid">
-            ${group.assets
-              .map((asset) => {
-                const isDeleted = Boolean(asset.localPath && state.visualDeletedPaths.has(asset.localPath));
-                const isKeep = keepSet.has(asset.id);
-                const thumbUrl = `/api/immich/thumbnail/${encodeURIComponent(asset.id)}`;
-                const isVideoAsset = String(asset.type || '').toUpperCase() === 'VIDEO';
-                const lightboxUrl =
-                  asset.localPath && asset.localPreviewable
-                    ? previewUrl(asset.localPath)
-                    : `/api/immich/thumbnail/${encodeURIComponent(asset.id)}?size=preview`;
-                const lightboxIsVideo = Boolean(asset.localPath && asset.localPreviewable && isVideoAsset);
-                const widthNum = Number(asset.width);
-                const heightNum = Number(asset.height);
-                const dims =
-                  Number.isFinite(widthNum) && widthNum > 0 && Number.isFinite(heightNum) && heightNum > 0
-                    ? `${widthNum}×${heightNum}`
-                    : '-';
-                const camera = [asset.make, asset.model].filter(Boolean).join(' ');
-                const displayPath = asset.localPath || asset.originalPath || '';
-                const parts = splitFilePath(displayPath);
-                const cardStateClass = isDeleted ? 'state-deleted' : isKeep ? 'state-keep' : 'state-delete';
-                const chipClass = isDeleted ? 'chip-deleted' : isKeep ? 'chip-keep' : 'chip-delete';
-                const chipText = isDeleted ? 'SOFT-DELETED' : isKeep ? 'KEEP' : 'SOFT DELETE';
-
-                return `
-                  <div class="dup-card ${cardStateClass}">
-                    <button type="button" class="dup-thumb-wrap" data-preview-url="${escapeHtml(lightboxUrl)}" data-preview-title="${escapeHtml(displayPath)}" data-preview-video="${lightboxIsVideo}" aria-label="Preview ${escapeHtml(asset.originalFileName)}">
-                      <img src="${escapeHtml(thumbUrl)}" loading="lazy" alt="${escapeHtml(asset.originalFileName)}" />
-                      ${asset.isPreferred ? '<span class="chip-pref">Preferred Folder</span>' : ''}
-                      ${asset.isFavorite ? '<span class="chip-fav">★ Favorite</span>' : ''}
-                      ${isVideoAsset ? '<span class="chip-video">VIDEO</span>' : ''}
-                      <span class="dup-state-chip ${chipClass}">${chipText}</span>
-                    </button>
-                    <div class="dup-card-body">
-                      <div class="dup-filename">${escapeHtml(parts.name || asset.originalFileName)}</div>
-                      <div class="dup-path mono">${escapeHtml(parts.dir || displayPath)}</div>
-                      <div class="dup-pills">
-                        ${
-                          isDeleted
-                            ? '<span class="pill pill-yellow">Soft-deleted — awaiting Immich rescan</span>'
-                            : asset.localPath
-                              ? '<span class="pill pill-green">Mapped to Windows</span>'
-                              : '<span class="pill pill-yellow">Unmapped path — add mapping in Settings</span>'
-                        }
-                        ${camera ? `<span class="pill pill-blue">${escapeHtml(camera)}</span>` : ''}
-                      </div>
-                      <div class="dup-meta">
-                        <span>${formatBytes(asset.fileSizeInByte)} · ${escapeHtml(dims)}</span>
-                        <span>${escapeHtml(formatDate(asset.localDateTime))}</span>
-                      </div>
-                    </div>
-                    <div class="dup-card-footer">
-                      <label class="checkbox-label">
-                        <input type="checkbox" class="visual-keep-toggle" data-group-id="${escapeHtml(group.duplicateId)}" data-asset-id="${escapeHtml(asset.id)}" ${isKeep ? 'checked' : ''} ${isDeleted ? 'disabled' : ''} />
-                        <span>Keep this asset</span>
-                      </label>
-                      ${
-                        asset.localPath
-                          ? `<button type="button" class="btn btn-ghost btn-xs btn-copy-path" data-copy-path="${escapeHtml(asset.localPath)}">Copy Path</button>`
-                          : ''
-                      }
-                    </div>
-                  </div>
-                `;
-              })
-              .join('')}
-          </div>
-        </div>
-      `;
-    })
-    .join('');
+  const targetCount = reset
+    ? Math.min(state.visualGroups.length, state.visualPageSize)
+    : Math.min(state.visualGroups.length, Math.max(state.visualRenderedCount, state.visualPageSize));
+  state.visualRenderedCount = targetCount;
+  container.innerHTML = state.visualGroups.slice(0, targetCount).map(renderVisualGroupHtml).join('');
+  updateVisualPaginationControls();
 }
 
 async function loadBackupValidation(mode = 'reset') {
@@ -2703,8 +3169,21 @@ function attachEventListeners() {
       return;
     }
 
+    const clearExactFiltersBtn = event.target.closest('.btn-clear-exact-filters');
+    if (clearExactFiltersBtn) {
+      document.getElementById('exact-search').value = '';
+      document.getElementById('exact-media-type').value = 'all';
+      document.getElementById('exact-only-preferred').checked = false;
+      document.getElementById('exact-only-cross').checked = false;
+      loadExactDuplicates(false);
+      return;
+    }
+
     const resolveGroupBtn = event.target.closest('.btn-resolve-group');
     if (resolveGroupBtn) {
+      if (state.exactDeleting) {
+        return;
+      }
       const sha = resolveGroupBtn.dataset.sha;
       const group = state.exactGroups.find((g) => g.sha256 === sha);
       const keepSet = state.exactSelections.get(sha) || new Set();
@@ -2732,21 +3211,52 @@ function attachEventListeners() {
       if (!confirmed) {
         return;
       }
-      resolveGroupBtn.disabled = true;
+      const prevLabel = resolveGroupBtn.textContent;
+      const groupHadFocus = Boolean(resolveGroupBtn.closest('.dup-group')?.contains(document.activeElement));
+      const reqSeqBeforeDelete = state.exactRequestSeq;
+      state.exactDeleting = true;
+      state.exactDeletingLabel = '';
+      resolveGroupBtn.textContent = 'Soft-Deleting…';
+      setExactResolveButtonsDisabled(true);
+      updateBulkExactButton();
+      updateExactPaginationControls();
       try {
-        await performSoftDelete(toDelete, `exact-duplicate:${sha.slice(0, 12)}`);
-        await loadExactDuplicates(false);
+        const result = await performSoftDelete(toDelete, `exact-duplicate:${sha.slice(0, 12)}`);
+        const deletedPaths = (result.deleted || []).map((item) => item.originalPath);
+        state.exactDeleting = false;
+        state.exactDeletingLabel = '';
+        setExactResolveButtonsDisabled(false);
+        if (state.exactRequestSeq !== reqSeqBeforeDelete) {
+          await loadExactDuplicates(false);
+        } else if (deletedPaths.length > 0) {
+          await applyExactGroupSoftDeleteInPlace(sha, deletedPaths, { restoreFocus: groupHadFocus });
+        } else if (resolveGroupBtn.isConnected) {
+          resolveGroupBtn.textContent = prevLabel;
+        }
         loadBadgesOnly();
       } catch (error) {
         showToast(error.message);
+        if (resolveGroupBtn.isConnected) {
+          resolveGroupBtn.textContent = prevLabel;
+        }
       } finally {
-        resolveGroupBtn.disabled = false;
+        state.exactDeleting = false;
+        state.exactDeletingLabel = '';
+        if (resolveGroupBtn.isConnected && resolveGroupBtn.textContent === 'Soft-Deleting…') {
+          resolveGroupBtn.textContent = prevLabel;
+        }
+        setExactResolveButtonsDisabled(false);
+        updateBulkExactButton();
+        updateExactPaginationControls();
       }
       return;
     }
 
     const resolveVisualBtn = event.target.closest('.btn-resolve-visual');
     if (resolveVisualBtn) {
+      if (state.visualDeleting) {
+        return;
+      }
       const groupId = resolveVisualBtn.dataset.groupId;
       const group = state.visualGroups.find((g) => g.duplicateId === groupId);
       const keepSet = state.visualSelections.get(groupId) || new Set();
@@ -2779,18 +3289,49 @@ function attachEventListeners() {
         return;
       }
 
+      const prevLabel = resolveVisualBtn.textContent;
+      state.visualDeleting = true;
       resolveVisualBtn.disabled = true;
+      resolveVisualBtn.textContent = 'Soft-Deleting…';
       try {
         const result = await performSoftDelete(toDelete, `visual-duplicate:${groupId.slice(0, 12)}`);
-        for (const item of result.deleted || []) {
+        const deleted = result.deleted || [];
+        for (const item of deleted) {
           state.visualDeletedPaths.add(item.originalPath);
         }
-        renderVisualGroups();
+        state.visualDeleting = false;
+        if (deleted.length > 0) {
+          const groupEl = document
+            .getElementById('visual-groups-list')
+            ?.querySelector(`.dup-group[data-group-id="${CSS.escape(groupId)}"]`);
+          if (groupEl) {
+            groupEl.outerHTML = renderVisualGroupHtml(group);
+          } else {
+            renderVisualGroups();
+          }
+        } else if (resolveVisualBtn.isConnected) {
+          resolveVisualBtn.textContent = prevLabel;
+        }
         loadBadgesOnly();
       } catch (error) {
         showToast(error.message);
+        if (resolveVisualBtn.isConnected) {
+          resolveVisualBtn.textContent = prevLabel;
+        }
       } finally {
-        resolveVisualBtn.disabled = false;
+        state.visualDeleting = false;
+        if (resolveVisualBtn.isConnected && resolveVisualBtn.textContent === 'Soft-Deleting…') {
+          resolveVisualBtn.textContent = prevLabel;
+        }
+        const currentBtn = document
+          .getElementById('visual-groups-list')
+          ?.querySelector(`.btn-resolve-visual[data-group-id="${CSS.escape(groupId)}"]`);
+        if (currentBtn) {
+          const remainingCount = group.assets.filter(
+            (asset) => !keepSet.has(asset.id) && asset.localPath && !state.visualDeletedPaths.has(asset.localPath),
+          ).length;
+          currentBtn.disabled = remainingCount === 0;
+        }
       }
       return;
     }
@@ -2978,16 +3519,35 @@ function attachEventListeners() {
     state.exactSearchTimer = setTimeout(() => loadExactDuplicates(false), 250);
   });
   document.getElementById('exact-media-type').addEventListener('change', () => loadExactDuplicates(false));
+  const pageSizeSelect = document.getElementById('exact-page-size');
+  pageSizeSelect.value = String(state.exactLimit);
+  pageSizeSelect.addEventListener('change', (event) => {
+    const parsed = Number.parseInt(event.target.value, 10);
+    state.exactLimit = VALID_EXACT_PAGE_SIZES.has(parsed) ? parsed : 50;
+    pageSizeSelect.value = String(state.exactLimit);
+    saveExactPageSize(state.exactLimit);
+    loadExactDuplicates(false);
+  });
   document.getElementById('exact-only-preferred').addEventListener('change', () => loadExactDuplicates(false));
   document.getElementById('exact-only-cross').addEventListener('change', () => loadExactDuplicates(false));
+  const showPreviewsToggle = document.getElementById('exact-show-previews');
+  showPreviewsToggle.checked = state.exactShowPreviews;
+  showPreviewsToggle.addEventListener('change', (event) => {
+    state.exactShowPreviews = Boolean(event.target.checked);
+    saveShowExactPreviews(state.exactShowPreviews);
+    if (!state.exactLoading && !state.exactError && state.exactSummary !== null && state.exactGroups.length > 0) {
+      renderExactGroups({ append: false });
+    }
+  });
   document.getElementById('btn-exact-load-more').addEventListener('click', () => {
-    state.exactOffset += state.exactLimit;
     loadExactDuplicates(true);
   });
 
   document.getElementById('btn-soft-delete-all-suggested').addEventListener('click', async () => {
-    const btn = document.getElementById('btn-soft-delete-all-suggested');
-    const { paths, totalBytes, emptyKeepGroups } = getBulkExactSelectionStats();
+    if (state.exactDeleting || state.exactLoading) {
+      return;
+    }
+    const { paths, totalBytes, emptyKeepGroups, affectedGroups } = getBulkExactSelectionStats();
     if (paths.length === 0) {
       showToast('No duplicate files selected for soft-delete');
       return;
@@ -2996,31 +3556,49 @@ function attachEventListeners() {
       state.config?.softDeleteMode === 'recycle-bin'
         ? 'Windows Recycle Bin (no in-app undo)'
         : 'Quarantine (1-click undo)';
+    const remainingUnloaded = Math.max(0, Number(state.exactSummary?.filteredGroups || 0) - state.exactGroups.length);
+    const unloadedNote =
+      remainingUnloaded > 0 ? ` (${remainingUnloaded.toLocaleString()} unloaded group(s) will not be affected)` : '';
     const allCopiesWarning =
       emptyKeepGroups > 0
         ? `WARNING: ${emptyKeepGroups} group(s) have NO kept copy checked — all copies in those group(s) will be deleted! `
         : '';
+    const detail =
+      paths.slice(0, 5).join('\n') +
+      (paths.length > 5 ? `\n…and ${(paths.length - 5).toLocaleString()} more` : '');
     const confirmed = await openConfirmDialog({
       title: emptyKeepGroups > 0 ? 'Delete All Copies in Selected Groups?' : 'Confirm Bulk Soft-Delete',
-      message: `${allCopiesWarning}Soft-delete ${paths.length} unchecked file(s) (${formatBytes(totalBytes)}) across ${state.exactGroups.length} visible group(s) to ${modeLabel}?`,
-      confirmLabel: `Soft-Delete ${paths.length} File(s)`,
+      message: `${allCopiesWarning}Soft-delete ${paths.length.toLocaleString()} unchecked file(s) (${formatBytes(totalBytes)}) from ${affectedGroups.toLocaleString()} of ${state.exactGroups.length.toLocaleString()} loaded group(s)${unloadedNote} to ${modeLabel}?`,
+      detail,
+      confirmLabel: `Soft-Delete ${paths.length.toLocaleString()} File(s)`,
     });
     if (!confirmed) {
       return;
     }
-    btn.disabled = true;
+    state.exactDeleting = true;
+    state.exactDeletingLabel = `Soft-Deleting ${paths.length.toLocaleString()} file(s)…`;
+    setExactResolveButtonsDisabled(true);
+    updateBulkExactButton();
+    updateExactPaginationControls();
     try {
       await performSoftDelete(paths, 'bulk-exact-duplicates');
+      state.exactDeleting = false;
+      state.exactDeletingLabel = '';
       await loadExactDuplicates(false);
       loadBadgesOnly();
     } catch (error) {
       showToast(error.message);
     } finally {
+      state.exactDeleting = false;
+      state.exactDeletingLabel = '';
+      setExactResolveButtonsDisabled(false);
       updateBulkExactButton();
+      updateExactPaginationControls();
     }
   });
 
   document.getElementById('btn-refresh-visual').addEventListener('click', loadVisualDuplicates);
+  document.getElementById('btn-visual-load-more').addEventListener('click', () => renderVisualGroups({ append: true }));
 
   document.querySelectorAll('.subtab').forEach((btn) => {
     btn.addEventListener('click', () => {

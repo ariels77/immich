@@ -1566,3 +1566,114 @@ test('HTTP server enforces scan validation, active cancel, resume 409 locks, Sca
     await rm(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('GET /api/duplicates/exact enforces default limit=50, clamping, non-numeric fallbacks, multi-page pagination, and filter forwarding', async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-exact-api-'));
+  const prefDir = path.join(tempRoot, 'Preferred');
+  const otherDir = path.join(tempRoot, 'Other');
+  const dataDir = path.join(tempRoot, 'data');
+  await mkdir(prefDir, { recursive: true });
+  await mkdir(otherDir, { recursive: true });
+
+  const app = createCompanionApp({ dataDir });
+  const { port } = await app.start(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [prefDir, otherDir],
+        preferredFolders: [prefDir],
+      }),
+    });
+
+    app.db.runInTransaction(() => {
+      for (let i = 0; i < 65; i += 1) {
+        const sha = String(i).padStart(64, 'a');
+        const isVideo = i % 5 === 0;
+        const ext = isVideo ? '.mp4' : '.jpg';
+        const mediaType = isVideo ? 'video' : 'image';
+        const dirA = i % 2 === 0 ? prefDir : otherDir;
+        const dirB = i % 3 === 0 ? otherDir : dirA;
+        const nameA = `item_${String(i).padStart(2, '0')}${ext}`;
+        const nameB = `item_${String(i).padStart(2, '0')}_copy${ext}`;
+        app.db.upsertFile({
+          path: path.join(dirA, nameA),
+          scope: 'source',
+          rootPath: dirA,
+          relativePath: nameA,
+          fileName: nameA,
+          ext,
+          mediaType,
+          size: 5000 + i * 50,
+          mtimeMs: 1_700_000_000_000 + i,
+          birthtimeMs: 1_700_000_000_000 + i,
+          sha256: sha,
+          scanId: 'api-page-scan',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        });
+        app.db.upsertFile({
+          path: path.join(dirB, nameB),
+          scope: 'source',
+          rootPath: dirB,
+          relativePath: nameB,
+          fileName: nameB,
+          ext,
+          mediaType,
+          size: 5000 + i * 50,
+          mtimeMs: 1_700_000_000_001 + i,
+          birthtimeMs: 1_700_000_000_001 + i,
+          sha256: sha,
+          scanId: 'api-page-scan',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        });
+      }
+    });
+
+    const defRes = await (await fetch(`${base}/api/duplicates/exact`)).json();
+    assert.equal(defRes.summary.limit, 50);
+    assert.equal(defRes.summary.offset, 0);
+    assert.equal(defRes.summary.totalGroups, 65);
+    assert.equal(defRes.groups.length, 50);
+    assert.equal(defRes.summary.hasMore, true);
+
+    const page2Res = await (await fetch(`${base}/api/duplicates/exact?limit=50&offset=50`)).json();
+    assert.equal(page2Res.summary.offset, 50);
+    assert.equal(page2Res.groups.length, 15);
+    assert.equal(page2Res.summary.hasMore, false);
+
+    const clampedLow = await (await fetch(`${base}/api/duplicates/exact?limit=0&offset=-5`)).json();
+    assert.equal(clampedLow.summary.limit, 1);
+    assert.equal(clampedLow.summary.offset, 0);
+    assert.equal(clampedLow.groups.length, 1);
+
+    const clampedHigh = await (await fetch(`${base}/api/duplicates/exact?limit=5000&offset=9999999`)).json();
+    assert.equal(clampedHigh.summary.limit, 1000);
+    assert.equal(clampedHigh.summary.offset, 1_000_000);
+    assert.equal(clampedHigh.groups.length, 0);
+    assert.equal(clampedHigh.summary.hasMore, false);
+
+    const nonNumeric = await (await fetch(`${base}/api/duplicates/exact?limit=abc&offset=xyz`)).json();
+    assert.equal(nonNumeric.summary.limit, 50);
+    assert.equal(nonNumeric.summary.offset, 0);
+    assert.equal(nonNumeric.groups.length, 50);
+
+    const filtered = await (
+      await fetch(`${base}/api/duplicates/exact?mediaType=video&onlyWithPreferred=true&onlyCrossFolder=true`)
+    ).json();
+    assert.ok(filtered.summary.filteredGroups > 0);
+    assert.ok(filtered.groups.every((g) => g.mediaType === 'video' && g.hasPreferred && g.spansMultipleFolders));
+
+    const searchRes = await (await fetch(`${base}/api/duplicates/exact?search=item_10`)).json();
+    assert.equal(searchRes.summary.filteredGroups, 1);
+
+    const invalidTypeRes = await (await fetch(`${base}/api/duplicates/exact?mediaType=audio`)).json();
+    assert.equal(invalidTypeRes.summary.filteredGroups, 0);
+    assert.equal(invalidTypeRes.groups.length, 0);
+  } finally {
+    await app.close();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});

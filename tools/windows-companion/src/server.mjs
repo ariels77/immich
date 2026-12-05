@@ -894,7 +894,7 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
         const mediaType = parsedUrl.searchParams.get('mediaType') || 'all';
         const onlyWithPreferred = parsedUrl.searchParams.get('onlyWithPreferred') === 'true';
         const onlyCrossFolder = parsedUrl.searchParams.get('onlyCrossFolder') === 'true';
-        const limit = parseClampedInt(parsedUrl.searchParams.get('limit'), 200, 1, 1000);
+        const limit = parseClampedInt(parsedUrl.searchParams.get('limit'), 50, 1, 1000);
         const offset = parseClampedInt(parsedUrl.searchParams.get('offset'), 0, 0, 1_000_000);
         const report = buildExactDuplicateReport(db, config.preferredFolders, {
           search,
