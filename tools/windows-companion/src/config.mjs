@@ -33,7 +33,7 @@ export function createDefaultConfig(dataDir = getDefaultDataDir()) {
   };
 }
 
-export function normalizeRawFolderPath(raw) {
+export function normalizeRawFolderPath(raw, platform = process.platform) {
   if (typeof raw !== 'string') {
     return '';
   }
@@ -47,10 +47,11 @@ export function normalizeRawFolderPath(raw) {
   if (!cleaned) {
     return '';
   }
-  if (process.platform === 'win32' && /^[a-zA-Z]:$/.test(cleaned)) {
+  const pathModule = platform === 'win32' ? path.win32 : path.posix;
+  if (platform === 'win32' && /^[a-zA-Z]:$/.test(cleaned)) {
     cleaned = `${cleaned}\\`;
   }
-  return path.resolve(cleaned);
+  return pathModule.resolve(cleaned);
 }
 
 function normalizeFolderList(list) {

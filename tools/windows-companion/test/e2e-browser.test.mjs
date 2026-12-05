@@ -32,11 +32,18 @@ test(
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-e2e-'));
     const dataDir = path.join(tempRoot, 'data');
     const myPictures = path.join(tempRoot, 'MyPictures');
+    const subAlbum = path.join(myPictures, 'SubAlbum');
     const downloads = path.join(tempRoot, 'Downloads');
     const externalDrive = path.join(tempRoot, 'ExternalBackup');
+    const emptyFolder = path.join(tempRoot, 'EmptyFolder');
+    const hiddenFolder = path.join(tempRoot, '.hidden-folder');
+    const specialFolder = path.join(tempRoot, "Photos & 'Trips' (2025)");
 
-    await mkdir(myPictures, { recursive: true });
+    await mkdir(subAlbum, { recursive: true });
     await mkdir(downloads, { recursive: true });
+    await mkdir(emptyFolder, { recursive: true });
+    await mkdir(hiddenFolder, { recursive: true });
+    await mkdir(specialFolder, { recursive: true });
     await mkdir(path.join(externalDrive, 'MovedFolder'), { recursive: true });
     await mkdir(path.join(externalDrive, 'Archive2019'), { recursive: true });
 
@@ -140,7 +147,162 @@ test(
       await page.click('#btn-save-settings');
       await page.waitFor("document.querySelector('#settings-feedback').innerText.includes('http://')");
 
-      await page.setValue('#cfg-source-folders', `${myPictures}\n${downloads}`);
+      await page.click('#btn-browse-source-folders');
+      await page.waitFor("!document.querySelector('#folder-picker-modal').classList.contains('hidden')");
+      await page.waitFor("document.querySelector('#folder-picker-path').value.length > 0");
+      await page.setValue('#folder-picker-path', tempRoot);
+      await page.click('#folder-picker-go');
+      await page.waitFor("document.querySelector('#folder-picker-list').innerText.includes('MyPictures')");
+      assert.ok((await page.getText('#folder-picker-list')).includes("Photos & 'Trips' (2025)"));
+
+      await page.setValue('#folder-picker-filter', 'NoSuchFolderXYZ');
+      await page.waitFor("document.querySelector('#folder-picker-list').innerText.includes('No subfolders match')");
+      await page.setValue('#folder-picker-filter', 'MyPic');
+      await page.waitFor("document.querySelectorAll('.folder-picker-check').length === 1");
+      await page.setValue('#folder-picker-filter', '');
+      await page.waitFor("document.querySelectorAll('.folder-picker-check').length >= 3");
+
+      await page.evaluate(
+        `(() => { const el = Array.from(document.querySelectorAll('.folder-picker-check')).find((item) => item.dataset.folderSelectPath === ${JSON.stringify(myPictures)}); el.focus(); el.click(); })()`,
+      );
+      await page.waitFor("document.querySelector('#folder-picker-selected-label').innerText.includes('Selected (1)')");
+      const focusPreservedAfterToggle = await page.evaluate(
+        `document.activeElement?.dataset?.folderSelectPath === ${JSON.stringify(myPictures)}`,
+      );
+      assert.equal(focusPreservedAfterToggle, true);
+
+      await page.evaluate(
+        `Array.from(document.querySelectorAll('.folder-picker-open-btn')).find((item) => item.dataset.folderOpenPath === ${JSON.stringify(myPictures)}).click()`,
+      );
+      await page.waitFor("document.querySelector('#folder-picker-list').innerText.includes('SubAlbum')");
+      assert.equal(
+        await page.evaluate("document.querySelector('#folder-picker-select-current').getAttribute('aria-pressed')"),
+        'true',
+      );
+      assert.equal(
+        await page.evaluate("document.querySelector('.folder-crumb-btn.current')?.getAttribute('aria-current')"),
+        'location',
+      );
+
+      await page.evaluate(
+        `Array.from(document.querySelectorAll('.folder-picker-open-btn')).find((item) => item.dataset.folderOpenPath === ${JSON.stringify(subAlbum)}).click()`,
+      );
+      await page.waitFor("document.querySelector('#folder-picker-list').innerText.includes('No subfolders in this directory')");
+      await page.click('#folder-picker-select-current');
+      await page.waitFor("document.querySelector('#folder-picker-selected-label').innerText.includes('Selected (2)')");
+
+      await page.click('#folder-picker-up');
+      await page.waitFor("document.querySelector('#folder-picker-list').innerText.includes('SubAlbum')");
+      await page.evaluate(
+        `Array.from(document.querySelectorAll('.folder-crumb-btn')).find((item) => item.dataset.folderJumpPath === ${JSON.stringify(tempRoot)}).click()`,
+      );
+      await page.waitFor("document.querySelector('#folder-picker-list').innerText.includes('Downloads')");
+
+      await page.evaluate(
+        `Array.from(document.querySelectorAll('.folder-picker-check')).find((item) => item.dataset.folderSelectPath === ${JSON.stringify(downloads)}).click()`,
+      );
+      await page.waitFor("document.querySelector('#folder-picker-selected-label').innerText.includes('Selected (3)')");
+
+      await page.evaluate(
+        `Array.from(document.querySelectorAll('.folder-chip-remove')).find((item) => item.dataset.folderRemovePath === ${JSON.stringify(subAlbum)}).click()`,
+      );
+      await page.waitFor("document.querySelector('#folder-picker-selected-label').innerText.includes('Selected (2)')");
+      assert.equal(
+        await page.evaluate("document.querySelector('#folder-picker-modal').contains(document.activeElement)"),
+        true,
+      );
+
+      await page.click('#folder-picker-show-hidden');
+      await page.waitFor("document.querySelector('#folder-picker-list').innerText.includes('.hidden-folder')");
+      await page.click('#folder-picker-show-hidden');
+      await page.waitFor("!document.querySelector('#folder-picker-list').innerText.includes('.hidden-folder')");
+
+      await page.setValue('#folder-picker-path', path.join(tempRoot, 'MissingDirXYZ'));
+      await page.evaluate(
+        "document.querySelector('#folder-picker-path').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))",
+      );
+      await page.waitFor("!document.querySelector('#folder-picker-error').classList.contains('hidden')");
+      assert.ok((await page.getText('#folder-picker-error')).includes('still viewing'));
+      assert.equal(
+        await page.evaluate("document.querySelector('#folder-picker-error').getAttribute('role')"),
+        'alert',
+      );
+
+      await page.setValue('#folder-picker-path', tempRoot);
+      await page.click('#folder-picker-go');
+      await page.waitFor("document.querySelector('#folder-picker-error').classList.contains('hidden')");
+
+      await page.click('#folder-picker-refresh-roots');
+      await page.waitFor("document.querySelectorAll('.folder-quick-btn').length >= 1");
+
+      await page.evaluate(
+        "document.body.focus(); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));",
+      );
+      assert.equal(
+        await page.evaluate("document.querySelector('#folder-picker-modal').contains(document.activeElement)"),
+        true,
+      );
+
+      await page.click('#folder-picker-clear-all');
+      await page.waitFor("document.querySelector('#folder-picker-selected-label').innerText.includes('Selected (0)')");
+      await page.evaluate(
+        `Array.from(document.querySelectorAll('.folder-picker-check')).find((item) => item.dataset.folderSelectPath === ${JSON.stringify(myPictures)}).click()`,
+      );
+      await page.evaluate(
+        `Array.from(document.querySelectorAll('.folder-picker-check')).find((item) => item.dataset.folderSelectPath === ${JSON.stringify(downloads)}).click()`,
+      );
+      await page.waitFor("document.querySelector('#folder-picker-apply').innerText.includes('Use Selected Folders (2)')");
+      await page.click('#folder-picker-apply');
+      await page.waitFor("document.querySelector('#folder-picker-modal').classList.contains('hidden')");
+      const pickedSources = await page.evaluate("document.querySelector('#cfg-source-folders').value");
+      assert.equal(pickedSources, `${myPictures}\n${downloads}`);
+
+      const originalQuarantineDir = await page.evaluate("document.querySelector('#cfg-quarantine-dir').value");
+      await page.click('#btn-browse-quarantine-dir');
+      await page.waitFor("!document.querySelector('#folder-picker-modal').classList.contains('hidden')");
+      await page.waitFor("!document.querySelector('#folder-picker-notice').classList.contains('hidden')");
+      await page.waitFor("document.querySelector('#folder-picker-path').value.length > 0");
+      await page.setValue('#folder-picker-path', tempRoot);
+      await page.click('#folder-picker-go');
+      await page.waitFor("document.querySelector('#folder-picker-list').innerText.includes('EmptyFolder')");
+
+      await page.evaluate(
+        `Array.from(document.querySelectorAll('.folder-picker-check')).find((item) => item.dataset.folderSelectPath === ${JSON.stringify(emptyFolder)}).click()`,
+      );
+      await page.waitFor("document.querySelectorAll('.folder-chip').length === 1");
+      await page.evaluate(
+        `Array.from(document.querySelectorAll('.folder-picker-check')).find((item) => item.dataset.folderSelectPath === ${JSON.stringify(downloads)}).click()`,
+      );
+      await page.waitFor("document.querySelectorAll('.folder-chip').length === 1");
+      await page.evaluate("document.querySelector('.folder-chip-remove').click()");
+      await page.waitFor("document.querySelector('#folder-picker-apply').disabled === true");
+      await page.evaluate(
+        `Array.from(document.querySelectorAll('.folder-picker-check')).find((item) => item.dataset.folderSelectPath === ${JSON.stringify(emptyFolder)}).click()`,
+      );
+      await page.waitFor("document.querySelector('#folder-picker-apply').disabled === false");
+      await page.evaluate(
+        "(() => { const el = document.querySelector('#folder-picker-select-current'); el.focus(); el.click(); })()",
+      );
+      await page.waitFor("document.querySelector('#folder-picker-select-current').disabled === true");
+      assert.equal(await page.evaluate('document.activeElement?.id'), 'folder-picker-path');
+      assert.equal(await page.evaluate('Boolean(document.activeElement?.disabled)'), false);
+      await page.evaluate(
+        `Array.from(document.querySelectorAll('.folder-picker-check')).find((item) => item.dataset.folderSelectPath === ${JSON.stringify(emptyFolder)}).click()`,
+      );
+      await page.click('#folder-picker-apply');
+      await page.waitFor("document.querySelector('#folder-picker-modal').classList.contains('hidden')");
+      assert.equal(await page.evaluate("document.querySelector('#cfg-quarantine-dir').value"), emptyFolder);
+
+      await page.click('#btn-browse-quarantine-dir');
+      await page.waitFor("!document.querySelector('#folder-picker-modal').classList.contains('hidden')");
+      await page.waitFor("document.querySelector('#folder-picker-path').value.length > 0");
+      await page.evaluate(
+        "document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))",
+      );
+      await page.waitFor("document.querySelector('#folder-picker-modal').classList.contains('hidden')");
+      assert.equal(await page.evaluate('document.activeElement?.id'), 'btn-browse-quarantine-dir');
+      await page.setValue('#cfg-quarantine-dir', originalQuarantineDir);
+
       await page.setValue('#cfg-preferred-folders', myPictures);
       await page.setValue('#cfg-backup-folders', externalDrive);
       await page.setValue('#cfg-immich-url', 'http://immich.local:2283');

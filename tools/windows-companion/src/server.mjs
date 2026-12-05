@@ -16,7 +16,7 @@ import {
 } from './config.mjs';
 import { CompanionDatabase } from './database.mjs';
 import { buildExactDuplicateReport } from './duplicates.mjs';
-import { assertDestinationInsideRoot, resolveRealRoots } from './fs-utils.mjs';
+import { assertDestinationInsideRoot, browseDirectory, resolveRealRoots } from './fs-utils.mjs';
 import { ImmichClient } from './immich-client.mjs';
 import { classifyMediaType, getExtension, getMimeType, isBrowserPreviewable } from './media.mjs';
 import { checkRootAvailability, hashFileSha256, scanScope } from './scanner.mjs';
@@ -66,6 +66,40 @@ function sendError(res, statusCode, message, extra = null) {
   sendJson(res, statusCode, extra ? { error: message, ...extra } : { error: message });
 }
 
+function assertSameOriginHeaders(req, hostHeader, { requireJsonContentType = false, rejectNoCorsMode = false } = {}) {
+  const secFetchSite = req.headers['sec-fetch-site'];
+  if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+    throw new HttpError(403, 'Cross-site requests are not allowed');
+  }
+
+  if (rejectNoCorsMode && req.headers['sec-fetch-mode'] === 'no-cors') {
+    throw new HttpError(403, 'no-cors requests are not allowed');
+  }
+
+  const originHeader = req.headers.origin;
+  if (originHeader !== undefined) {
+    let parsedOrigin;
+    try {
+      parsedOrigin = new URL(originHeader);
+    } catch {
+      throw new HttpError(403, 'Forbidden origin');
+    }
+    if (
+      (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') ||
+      parsedOrigin.host.toLowerCase() !== hostHeader.trim().toLowerCase()
+    ) {
+      throw new HttpError(403, 'Cross-origin requests are not allowed');
+    }
+  }
+
+  if (requireJsonContentType) {
+    const contentType = req.headers['content-type'];
+    if (contentType && !contentType.toLowerCase().split(';')[0].trim().startsWith('application/json')) {
+      throw new HttpError(403, 'Mutating requests must use application/json');
+    }
+  }
+}
+
 function assertLocalhostRequest(req, boundPort = null) {
   const hostHeader = req.headers.host;
   if (!hostHeader) {
@@ -84,31 +118,7 @@ function assertLocalhostRequest(req, boundPort = null) {
 
   const method = req.method || 'GET';
   if (MUTATING_METHODS.has(method)) {
-    const secFetchSite = req.headers['sec-fetch-site'];
-    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
-      throw new HttpError(403, 'Cross-site mutating requests are not allowed');
-    }
-
-    const originHeader = req.headers.origin;
-    if (originHeader !== undefined) {
-      let parsedOrigin;
-      try {
-        parsedOrigin = new URL(originHeader);
-      } catch {
-        throw new HttpError(403, 'Forbidden origin');
-      }
-      if (
-        (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') ||
-        parsedOrigin.host.toLowerCase() !== hostHeader.trim().toLowerCase()
-      ) {
-        throw new HttpError(403, 'Cross-origin mutating requests are not allowed');
-      }
-    }
-
-    const contentType = req.headers['content-type'];
-    if (contentType && !contentType.toLowerCase().split(';')[0].trim().startsWith('application/json')) {
-      throw new HttpError(403, 'Mutating requests must use application/json');
-    }
+    assertSameOriginHeaders(req, hostHeader, { requireJsonContentType: true });
   }
 }
 
@@ -573,6 +583,17 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
 
       if (method === 'GET' && pathname === '/api/health') {
         sendJson(res, 200, { ok: true, platform: process.platform, dataDir: resolvedDataDir });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/fs/browse') {
+        assertSameOriginHeaders(req, req.headers.host || '', { rejectNoCorsMode: true });
+        const targetPath = parsedUrl.searchParams.get('path') || '';
+        const showHidden = parsedUrl.searchParams.get('showHidden') === 'true';
+        const includeRoots = parsedUrl.searchParams.get('includeRoots') !== 'false';
+        const refreshRoots = parsedUrl.searchParams.get('refreshRoots') === 'true';
+        const listing = await browseDirectory(targetPath, { showHidden, includeRoots, refreshRoots });
+        sendJson(res, 200, listing);
         return;
       }
 

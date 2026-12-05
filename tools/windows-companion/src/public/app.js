@@ -31,6 +31,23 @@ const state = {
   copyPollTimer: null,
   lastFocusedElement: null,
   confirmResolve: null,
+  folderPicker: {
+    targetInputId: null,
+    mode: 'multi',
+    platform: null,
+    currentPath: '',
+    parentPath: null,
+    breadcrumbs: [],
+    roots: [],
+    shortcuts: [],
+    directories: [],
+    totalDirectories: 0,
+    truncated: false,
+    selected: new Map(),
+    hadInitialSelection: false,
+    requestSeq: 0,
+    abortController: null,
+  },
 };
 
 function escapeHtml(value) {
@@ -246,6 +263,499 @@ function closeLightbox() {
   if (state.lastFocusedElement && typeof state.lastFocusedElement.focus === 'function') {
     state.lastFocusedElement.focus();
   }
+}
+
+function stripOuterQuotes(rawPath) {
+  const trimmed = String(rawPath || '').trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function normalizeFolderKey(rawPath) {
+  let cleaned = stripOuterQuotes(rawPath);
+  if (!cleaned) {
+    return '';
+  }
+  const isWin = (state.folderPicker.platform || state.meta?.platform) === 'win32';
+  if (isWin) {
+    cleaned = cleaned.replaceAll('/', '\\');
+    const isUnc = cleaned.startsWith('\\\\');
+    cleaned = isUnc
+      ? `\\\\${cleaned.slice(2).replace(/\\+/g, '\\')}`
+      : cleaned.replace(/\\+/g, '\\');
+    if (/^[a-zA-Z]:\\*$/.test(cleaned)) {
+      return `${cleaned[0].toLowerCase()}:\\`;
+    }
+    cleaned = cleaned.replace(/\\+$/, '');
+    return cleaned.toLowerCase();
+  }
+  cleaned = cleaned.replace(/\/+/g, '/');
+  if (cleaned === '/') {
+    return '/';
+  }
+  return cleaned.replace(/\/+$/, '');
+}
+
+function formatChipPath(fullPath, maxLength = 48) {
+  const text = String(fullPath || '');
+  if (text.length <= maxLength) {
+    return text;
+  }
+  const middleFallback = () => {
+    const keepStart = Math.max(8, Math.floor((maxLength - 1) / 2));
+    const keepEnd = Math.max(8, maxLength - 1 - keepStart);
+    return `${text.slice(0, keepStart)}…${text.slice(-keepEnd)}`;
+  };
+  const sep = text.includes('\\') ? '\\' : '/';
+  const parts = text.split(/[\\/]+/).filter(Boolean);
+  if (parts.length <= 2) {
+    return middleFallback();
+  }
+  const prefix = text.startsWith('\\\\')
+    ? `\\\\${parts[0]}${sep}`
+    : text.startsWith('/')
+      ? `/${parts[0]}${sep}`
+      : `${parts[0]}${sep}`;
+  const tail = parts.slice(-2).join(sep);
+  const candidate = `${prefix}…${sep}${tail}`;
+  if (candidate.length <= maxLength) {
+    return candidate;
+  }
+  const lastSegment = parts[parts.length - 1];
+  const shortCandidate = `${prefix}…${sep}${lastSegment}`;
+  if (shortCandidate.length <= maxLength) {
+    return shortCandidate;
+  }
+  const remaining = maxLength - prefix.length - 2;
+  if (remaining < 8) {
+    return middleFallback();
+  }
+  return `${prefix}…${sep}${lastSegment.slice(-remaining)}`;
+}
+
+function setFolderPickerError(message = '') {
+  const errorEl = document.getElementById('folder-picker-error');
+  if (!message) {
+    errorEl.textContent = '';
+    errorEl.classList.add('hidden');
+    return;
+  }
+  errorEl.textContent = message;
+  errorEl.classList.remove('hidden');
+}
+
+function setFolderPickerNotice(message = '') {
+  const noticeEl = document.getElementById('folder-picker-notice');
+  if (!message) {
+    noticeEl.textContent = '';
+    noticeEl.classList.add('hidden');
+    return;
+  }
+  noticeEl.textContent = message;
+  noticeEl.classList.remove('hidden');
+}
+
+function syncFolderPickerListSelection() {
+  const fp = state.folderPicker;
+  const rows = document.querySelectorAll('#folder-picker-list .folder-picker-row');
+  rows.forEach((row) => {
+    const input = row.querySelector('.folder-picker-check');
+    if (!input) {
+      return;
+    }
+    const key = normalizeFolderKey(input.dataset.folderSelectPath || '');
+    const isSelected = Boolean(key && fp.selected.has(key));
+    input.checked = isSelected;
+    row.classList.toggle('selected', isSelected);
+  });
+}
+
+function renderFolderPickerSelection() {
+  const fp = state.folderPicker;
+  const chipsEl = document.getElementById('folder-picker-chips');
+  const labelEl = document.getElementById('folder-picker-selected-label');
+  const clearBtn = document.getElementById('folder-picker-clear-all');
+  const applyBtn = document.getElementById('folder-picker-apply');
+  const selectCurrentBtn = document.getElementById('folder-picker-select-current');
+
+  const selectedValues = [...fp.selected.values()];
+  const count = selectedValues.length;
+  labelEl.textContent =
+    fp.mode === 'single' ? (count > 0 ? 'Selected Folder' : 'No folder selected') : `Selected (${count})`;
+
+  clearBtn.classList.toggle('hidden', fp.mode === 'single' || count === 0);
+
+  if (fp.mode === 'single') {
+    applyBtn.textContent = 'Use Selected Folder';
+    applyBtn.disabled = count === 0;
+  } else if (count > 0) {
+    applyBtn.textContent = `Use Selected Folders (${count})`;
+    applyBtn.disabled = false;
+  } else if (fp.hadInitialSelection) {
+    applyBtn.textContent = 'Clear Selection';
+    applyBtn.disabled = false;
+  } else {
+    applyBtn.textContent = 'Use Selected Folders';
+    applyBtn.disabled = true;
+  }
+
+  const currentKey = fp.currentPath ? normalizeFolderKey(fp.currentPath) : '';
+  const currentSelected = Boolean(currentKey && fp.selected.has(currentKey));
+  selectCurrentBtn.disabled = !fp.currentPath || (fp.mode === 'single' && currentSelected);
+  selectCurrentBtn.setAttribute('aria-pressed', currentSelected ? 'true' : 'false');
+  selectCurrentBtn.textContent = currentSelected ? '✓ Current Selected' : 'Select Current';
+
+  if (count === 0) {
+    const emptyHint =
+      fp.mode === 'single'
+        ? 'No folder selected yet. Choose a folder above or click "Select Current".'
+        : 'No folders selected yet. Check folders above or click "Select Current".';
+    chipsEl.innerHTML = `<span class="muted">${emptyHint}</span>`;
+    return;
+  }
+
+  chipsEl.innerHTML = selectedValues
+    .map(
+      (folderPath) => `
+      <span class="folder-chip" title="${escapeHtml(folderPath)}">
+        <span class="folder-chip-text mono">${escapeHtml(formatChipPath(folderPath))}</span>
+        <button
+          type="button"
+          class="folder-chip-remove"
+          data-folder-remove-path="${escapeHtml(folderPath)}"
+          aria-label="Remove ${escapeHtml(folderPath)}"
+        >✕</button>
+      </span>
+    `,
+    )
+    .join('');
+}
+
+function renderFolderPickerQuickBar() {
+  const fp = state.folderPicker;
+  const quickEl = document.getElementById('folder-picker-quick');
+  const currentKey = fp.currentPath ? normalizeFolderKey(fp.currentPath) : '';
+  const items = [...fp.roots, ...fp.shortcuts];
+  const seen = new Set();
+  const deduped = [];
+  for (const item of items) {
+    const key = normalizeFolderKey(item.path);
+    if (!seen.has(key)) {
+      seen.add(key);
+      deduped.push(item);
+    }
+  }
+  quickEl.innerHTML = deduped
+    .map((item) => {
+      const active = normalizeFolderKey(item.path) === currentKey ? ' active' : '';
+      return `<button type="button" class="folder-quick-btn${active}" data-folder-jump-path="${escapeHtml(item.path)}" title="${escapeHtml(item.path)}">${escapeHtml(item.label)}</button>`;
+    })
+    .join('');
+}
+
+function renderFolderPickerBreadcrumbs() {
+  const fp = state.folderPicker;
+  const el = document.getElementById('folder-picker-breadcrumbs');
+  if (!fp.breadcrumbs.length) {
+    el.innerHTML = '';
+    return;
+  }
+  el.innerHTML = fp.breadcrumbs
+    .map((crumb, idx) => {
+      const isLast = idx === fp.breadcrumbs.length - 1;
+      const sep = idx > 0 ? '<span class="folder-crumb-sep" aria-hidden="true">›</span>' : '';
+      const currentAttr = isLast ? ' aria-current="location"' : '';
+      return `${sep}<button type="button" class="folder-crumb-btn${isLast ? ' current' : ''}" data-folder-jump-path="${escapeHtml(crumb.path)}"${currentAttr}>${escapeHtml(crumb.label)}</button>`;
+    })
+    .join('');
+}
+
+function renderFolderPickerList() {
+  const fp = state.folderPicker;
+  const listEl = document.getElementById('folder-picker-list');
+  const filterText = document.getElementById('folder-picker-filter').value.trim().toLowerCase();
+  const visible = filterText
+    ? fp.directories.filter((dir) => dir.name.toLowerCase().includes(filterText))
+    : fp.directories;
+  const truncNote = fp.truncated
+    ? `<div class="muted mt-sm">Showing first ${fp.directories.length} of ${Number(fp.totalDirectories)} folders. Type a path above to jump directly.</div>`
+    : '';
+
+  if (visible.length === 0) {
+    let emptyText;
+    if (!fp.currentPath) {
+      emptyText = 'Enter a valid folder path above or select a drive to browse.';
+    } else if (filterText) {
+      emptyText = fp.truncated
+        ? `No matches in the first ${fp.directories.length} subfolders.`
+        : 'No subfolders match your filter.';
+    } else {
+      emptyText = 'No subfolders in this directory. Click "Select Current" to pick this folder.';
+    }
+    listEl.innerHTML = `<div class="empty-state">${emptyText}</div>${truncNote}`;
+    return;
+  }
+
+  const inputType = fp.mode === 'single' ? 'radio' : 'checkbox';
+  const rowsHtml = visible
+    .map((dir) => {
+      const key = normalizeFolderKey(dir.path);
+      const checked = fp.selected.has(key);
+      return `
+        <div class="folder-picker-row${checked ? ' selected' : ''}">
+          <div class="folder-picker-row-main">
+            <input
+              type="${inputType}"
+              name="folder-picker-selection"
+              class="folder-picker-check"
+              data-folder-select-path="${escapeHtml(dir.path)}"
+              aria-label="Select ${escapeHtml(dir.name)}"
+              ${checked ? 'checked' : ''}
+            />
+            <button
+              type="button"
+              class="folder-picker-open-btn"
+              data-folder-open-path="${escapeHtml(dir.path)}"
+              title="Open ${escapeHtml(dir.path)}"
+            >📁 ${escapeHtml(dir.name)}</button>
+          </div>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs"
+            data-folder-open-path="${escapeHtml(dir.path)}"
+            tabindex="-1"
+            aria-hidden="true"
+          >Open →</button>
+        </div>
+      `;
+    })
+    .join('');
+
+  listEl.innerHTML = rowsHtml + truncNote;
+}
+
+function toggleFolderPickerPath(folderPath) {
+  const fp = state.folderPicker;
+  const cleaned = stripOuterQuotes(folderPath);
+  const key = normalizeFolderKey(cleaned);
+  if (!key) {
+    return;
+  }
+  if (fp.mode === 'single') {
+    fp.selected.clear();
+    fp.selected.set(key, cleaned);
+  } else if (fp.selected.has(key)) {
+    fp.selected.delete(key);
+  } else {
+    fp.selected.set(key, cleaned);
+  }
+  syncFolderPickerListSelection();
+  renderFolderPickerSelection();
+}
+
+function ensureFocusInsideFolderPicker() {
+  const modal = document.getElementById('folder-picker-modal');
+  if (modal.classList.contains('hidden')) {
+    return;
+  }
+  const active = document.activeElement;
+  if (!active || !modal.contains(active) || active.disabled || active.closest('.hidden') || active.offsetParent === null) {
+    document.getElementById('folder-picker-path').focus();
+  }
+}
+
+async function browseFolderPicker(
+  targetPath = '',
+  { fallbackToDefault = false, includeRoots = false, refreshRoots = false, keepNotice = false } = {},
+) {
+  const fp = state.folderPicker;
+  if (fp.abortController) {
+    fp.abortController.abort();
+  }
+  const controller = new AbortController();
+  fp.abortController = controller;
+  const reqId = (fp.requestSeq += 1);
+  const showHidden = document.getElementById('folder-picker-show-hidden').checked;
+  const listEl = document.getElementById('folder-picker-list');
+  setFolderPickerError('');
+  if (!keepNotice) {
+    setFolderPickerNotice('');
+  }
+  listEl.innerHTML = '<div class="empty-state">Loading folders...</div>';
+
+  const shouldIncludeRoots = includeRoots || refreshRoots || (fp.roots.length === 0 && fp.shortcuts.length === 0);
+  const params = new URLSearchParams();
+  if (targetPath) {
+    params.set('path', targetPath);
+  }
+  if (showHidden) {
+    params.set('showHidden', 'true');
+  }
+  if (!shouldIncludeRoots) {
+    params.set('includeRoots', 'false');
+  }
+  if (refreshRoots) {
+    params.set('refreshRoots', 'true');
+  }
+
+  try {
+    const data = await api(`/api/fs/browse?${params.toString()}`, { signal: controller.signal });
+    if (reqId !== fp.requestSeq) {
+      return;
+    }
+    if (data.platform && data.platform !== fp.platform) {
+      fp.platform = data.platform;
+      const rekeyed = new Map();
+      for (const value of fp.selected.values()) {
+        const key = normalizeFolderKey(value);
+        if (key && !rekeyed.has(key)) {
+          rekeyed.set(key, value);
+        }
+      }
+      fp.selected = rekeyed;
+    }
+    fp.currentPath = data.currentPath || '';
+    fp.parentPath = data.parentPath || null;
+    fp.breadcrumbs = data.breadcrumbs || [];
+    if (Array.isArray(data.roots)) {
+      fp.roots = data.roots;
+    }
+    if (Array.isArray(data.shortcuts)) {
+      fp.shortcuts = data.shortcuts;
+    }
+    fp.directories = data.directories || [];
+    fp.totalDirectories = data.totalDirectories || 0;
+    fp.truncated = Boolean(data.truncated);
+
+    document.getElementById('folder-picker-path').value = fp.currentPath;
+    document.getElementById('folder-picker-up').disabled = !fp.parentPath;
+    document.getElementById('folder-picker-filter').value = '';
+
+    renderFolderPickerQuickBar();
+    renderFolderPickerBreadcrumbs();
+    renderFolderPickerList();
+    renderFolderPickerSelection();
+    ensureFocusInsideFolderPicker();
+  } catch (error) {
+    if (error?.name === 'AbortError' || reqId !== fp.requestSeq) {
+      return;
+    }
+    if (fallbackToDefault && targetPath) {
+      setFolderPickerNotice(`Folder unavailable (${targetPath}) — showing default folder instead.`);
+      await browseFolderPicker('', {
+        fallbackToDefault: false,
+        includeRoots: true,
+        refreshRoots,
+        keepNotice: true,
+      });
+      return;
+    }
+    const stillViewing = fp.currentPath ? ` — still viewing ${fp.currentPath}` : '';
+    setFolderPickerError(`${error.message}${stillViewing}`);
+    renderFolderPickerList();
+    renderFolderPickerSelection();
+    ensureFocusInsideFolderPicker();
+  } finally {
+    if (fp.abortController === controller) {
+      fp.abortController = null;
+    }
+  }
+}
+
+function openFolderPicker({ targetInputId, mode = 'multi', title = 'Select Folders', triggerElement = null }) {
+  const targetEl = document.getElementById(targetInputId);
+  if (!targetEl) {
+    return;
+  }
+  const fp = state.folderPicker;
+  if (fp.abortController) {
+    fp.abortController.abort();
+    fp.abortController = null;
+  }
+  state.lastFocusedElement = triggerElement || document.activeElement;
+  fp.targetInputId = targetInputId;
+  fp.mode = mode === 'single' ? 'single' : 'multi';
+  fp.platform = state.meta?.platform || fp.platform;
+  fp.currentPath = '';
+  fp.parentPath = null;
+  fp.breadcrumbs = [];
+  fp.roots = [];
+  fp.shortcuts = [];
+  fp.directories = [];
+  fp.totalDirectories = 0;
+  fp.truncated = false;
+  fp.selected.clear();
+
+  const existingPaths = fp.mode === 'single' ? [targetEl.value.trim()].filter(Boolean) : parseLines(targetEl.value);
+  for (const rawPath of existingPaths) {
+    const cleaned = stripOuterQuotes(rawPath);
+    const key = normalizeFolderKey(cleaned);
+    if (key && !fp.selected.has(key)) {
+      fp.selected.set(key, cleaned);
+    }
+  }
+  fp.hadInitialSelection = fp.selected.size > 0;
+
+  document.getElementById('folder-picker-title').textContent = title;
+  document.getElementById('folder-picker-path').value = '';
+  document.getElementById('folder-picker-up').disabled = true;
+  document.getElementById('folder-picker-quick').innerHTML = '';
+  document.getElementById('folder-picker-breadcrumbs').innerHTML = '';
+  document.getElementById('folder-picker-filter').value = '';
+  document.getElementById('folder-picker-show-hidden').checked = false;
+  setFolderPickerNotice('');
+  setFolderPickerError('');
+  renderFolderPickerSelection();
+
+  const modal = document.getElementById('folder-picker-modal');
+  modal.classList.remove('hidden');
+  document.getElementById('folder-picker-path').focus();
+
+  const startPath = existingPaths[0] ? stripOuterQuotes(existingPaths[0]) : '';
+  browseFolderPicker(startPath, { fallbackToDefault: Boolean(startPath), includeRoots: true });
+}
+
+function closeFolderPicker() {
+  const modal = document.getElementById('folder-picker-modal');
+  if (modal.classList.contains('hidden')) {
+    return;
+  }
+  modal.classList.add('hidden');
+  if (state.folderPicker.abortController) {
+    state.folderPicker.abortController.abort();
+    state.folderPicker.abortController = null;
+  }
+  state.folderPicker.requestSeq += 1;
+  if (state.lastFocusedElement && typeof state.lastFocusedElement.focus === 'function') {
+    state.lastFocusedElement.focus();
+  }
+}
+
+function applyFolderPicker() {
+  const fp = state.folderPicker;
+  const targetEl = fp.targetInputId ? document.getElementById(fp.targetInputId) : null;
+  if (!targetEl) {
+    closeFolderPicker();
+    return;
+  }
+  const chosen = [...fp.selected.values()];
+  if (fp.mode === 'single') {
+    targetEl.value = chosen[0] || '';
+  } else {
+    targetEl.value = chosen.join('\n');
+  }
+  targetEl.dispatchEvent(new Event('input', { bubbles: true }));
+  closeFolderPicker();
+  showToast(
+    chosen.length > 0
+      ? `Selected ${chosen.length} folder(s) — click Save Settings to persist`
+      : 'Cleared folder selection — click Save Settings to persist',
+  );
 }
 
 function copyTextToClipboard(text) {
@@ -2185,6 +2695,92 @@ function attachEventListeners() {
   document.getElementById('btn-test-immich').addEventListener('click', () => testImmichConnection(false));
   document.getElementById('btn-autofill-mappings').addEventListener('click', () => testImmichConnection(true));
 
+  document.querySelectorAll('.btn-browse-folders').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      openFolderPicker({
+        targetInputId: btn.dataset.targetInput,
+        mode: btn.dataset.pickerMode || 'multi',
+        title: btn.dataset.pickerTitle || 'Select Folders',
+        triggerElement: btn,
+      });
+    });
+  });
+
+  document.getElementById('folder-picker-close').addEventListener('click', closeFolderPicker);
+  document.getElementById('folder-picker-cancel').addEventListener('click', closeFolderPicker);
+  document.getElementById('folder-picker-backdrop').addEventListener('click', closeFolderPicker);
+  document.getElementById('folder-picker-apply').addEventListener('click', applyFolderPicker);
+  document.getElementById('folder-picker-up').addEventListener('click', () => {
+    if (state.folderPicker.parentPath) {
+      browseFolderPicker(state.folderPicker.parentPath);
+    }
+  });
+  document.getElementById('folder-picker-go').addEventListener('click', () => {
+    browseFolderPicker(document.getElementById('folder-picker-path').value.trim());
+  });
+  document.getElementById('folder-picker-path').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      browseFolderPicker(event.target.value.trim());
+    }
+  });
+  document.getElementById('folder-picker-select-current').addEventListener('click', () => {
+    if (state.folderPicker.currentPath) {
+      toggleFolderPickerPath(state.folderPicker.currentPath);
+      ensureFocusInsideFolderPicker();
+    }
+  });
+  document.getElementById('folder-picker-refresh-roots').addEventListener('click', () => {
+    browseFolderPicker(state.folderPicker.currentPath, {
+      fallbackToDefault: Boolean(state.folderPicker.currentPath),
+      includeRoots: true,
+      refreshRoots: true,
+    });
+  });
+  document.getElementById('folder-picker-filter').addEventListener('input', renderFolderPickerList);
+  document.getElementById('folder-picker-show-hidden').addEventListener('change', () => {
+    browseFolderPicker(state.folderPicker.currentPath);
+  });
+  document.getElementById('folder-picker-clear-all').addEventListener('click', () => {
+    state.folderPicker.selected.clear();
+    syncFolderPickerListSelection();
+    renderFolderPickerSelection();
+    ensureFocusInsideFolderPicker();
+  });
+
+  const folderPickerModal = document.getElementById('folder-picker-modal');
+  folderPickerModal.addEventListener('click', (event) => {
+    const jumpBtn = event.target.closest('[data-folder-jump-path]');
+    if (jumpBtn) {
+      browseFolderPicker(jumpBtn.dataset.folderJumpPath);
+      return;
+    }
+    const openBtn = event.target.closest('[data-folder-open-path]');
+    if (openBtn) {
+      browseFolderPicker(openBtn.dataset.folderOpenPath);
+      return;
+    }
+    const removeBtn = event.target.closest('[data-folder-remove-path]');
+    if (removeBtn) {
+      const key = normalizeFolderKey(removeBtn.dataset.folderRemovePath);
+      state.folderPicker.selected.delete(key);
+      syncFolderPickerListSelection();
+      renderFolderPickerSelection();
+      const nextChipBtn = folderPickerModal.querySelector('.folder-chip-remove');
+      if (nextChipBtn) {
+        nextChipBtn.focus();
+      } else {
+        ensureFocusInsideFolderPicker();
+      }
+    }
+  });
+  folderPickerModal.addEventListener('change', (event) => {
+    const check = event.target.closest('.folder-picker-check');
+    if (check) {
+      toggleFolderPickerPath(check.dataset.folderSelectPath);
+    }
+  });
+
   document.getElementById('lightbox-close').addEventListener('click', closeLightbox);
   document.querySelector('#lightbox .lightbox-backdrop').addEventListener('click', closeLightbox);
 
@@ -2195,16 +2791,21 @@ function attachEventListeners() {
 
   document.addEventListener('keydown', (event) => {
     const confirmModal = document.getElementById('confirm-modal');
+    const pickerModal = document.getElementById('folder-picker-modal');
     const lightbox = document.getElementById('lightbox');
     const activeModal = !confirmModal.classList.contains('hidden')
       ? confirmModal
-      : !lightbox.classList.contains('hidden')
-        ? lightbox
-        : null;
+      : !pickerModal.classList.contains('hidden')
+        ? pickerModal
+        : !lightbox.classList.contains('hidden')
+          ? lightbox
+          : null;
 
     if (event.key === 'Escape' && activeModal) {
       if (activeModal === confirmModal) {
         closeConfirmDialog(false);
+      } else if (activeModal === pickerModal) {
+        closeFolderPicker();
       } else {
         closeLightbox();
       }
@@ -2212,12 +2813,21 @@ function attachEventListeners() {
     }
 
     if (event.key === 'Tab' && activeModal) {
-      const focusables = [...activeModal.querySelectorAll('button:not(:disabled), [href], input:not(:disabled), [tabindex]:not([tabindex="-1"])')];
+      const focusables = [
+        ...activeModal.querySelectorAll(
+          'button:not(:disabled):not([tabindex="-1"]), [href]:not([tabindex="-1"]), input:not(:disabled):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ].filter((el) => !el.closest('.hidden') && el.offsetParent !== null);
       if (focusables.length === 0) {
         return;
       }
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
+      if (!activeModal.contains(document.activeElement)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+        return;
+      }
       if (event.shiftKey && document.activeElement === first) {
         event.preventDefault();
         last.focus();

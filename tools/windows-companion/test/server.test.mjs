@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { browseDirectory, buildPathBreadcrumbs, getBrowseRoots } from '../src/fs-utils.mjs';
 import { createCompanionApp } from '../src/server.mjs';
 
 function rawHttpRequest({ port, method = 'GET', reqPath = '/', headers = {}, body = null }) {
@@ -993,3 +994,246 @@ test('HTTP server enforces cleared-URL API key reset, configured backup root ind
   }
 });
 
+test('GET /api/fs/browse and fs-utils browse helpers handle win32 paths, timeouts, truncation, hidden dirs, symlinks, and security headers', async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-browse-'));
+  const dataDir = path.join(tempRoot, 'data');
+  const dirA = path.join(tempRoot, 'Folder 10');
+  const dirB = path.join(tempRoot, 'Folder 2');
+  const hiddenDir = path.join(tempRoot, '.secret-folder');
+  const regularFile = path.join(tempRoot, 'photo.jpg');
+  const symlinkTarget = path.join(tempRoot, 'TargetDir');
+  const symlinkDir = path.join(tempRoot, 'LinkedDir');
+  const brokenLink = path.join(tempRoot, 'BrokenLink');
+  const fileLink = path.join(tempRoot, 'FileLink');
+
+  await mkdir(dirA, { recursive: true });
+  await mkdir(dirB, { recursive: true });
+  await mkdir(hiddenDir, { recursive: true });
+  await mkdir(symlinkTarget, { recursive: true });
+  await writeFile(regularFile, 'image-bytes');
+  await symlink(symlinkTarget, symlinkDir);
+  await symlink(path.join(tempRoot, 'MissingTarget'), brokenLink);
+  await symlink(regularFile, fileLink);
+
+  const winCrumbs = buildPathBreadcrumbs('C:\\Users\\Alice\\Pictures', path.win32);
+  assert.deepEqual(winCrumbs, [
+    { label: 'C:\\', path: 'C:\\' },
+    { label: 'Users', path: 'C:\\Users' },
+    { label: 'Alice', path: 'C:\\Users\\Alice' },
+    { label: 'Pictures', path: 'C:\\Users\\Alice\\Pictures' },
+  ]);
+
+  const relativeCrumbs = buildPathBreadcrumbs('foo/bar/baz', path.posix);
+  assert.deepEqual(relativeCrumbs, [
+    { label: 'foo', path: 'foo' },
+    { label: 'bar', path: 'foo/bar' },
+    { label: 'baz', path: 'foo/bar/baz' },
+  ]);
+
+  const posixBackslashCrumbs = buildPathBreadcrumbs('/tmp/my\\folder/sub', path.posix);
+  assert.deepEqual(posixBackslashCrumbs, [
+    { label: '/', path: '/' },
+    { label: 'tmp', path: '/tmp' },
+    { label: 'my\\folder', path: '/tmp/my\\folder' },
+    { label: 'sub', path: '/tmp/my\\folder/sub' },
+  ]);
+
+  const winRoots = await getBrowseRoots({
+    platform: 'win32',
+    homedir: 'C:\\Users\\Alice',
+    defaultPicturesDir: 'C:\\Users\\Alice\\Pictures',
+    oneDriveDir: 'C:\\Users\\Alice\\OneDrive',
+    timeoutMs: 25,
+    accessImpl: async (candidate) => {
+      if (candidate === 'Z:\\') {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        return;
+      }
+      if (
+        [
+          'C:\\',
+          'E:\\',
+          'C:\\Users\\Alice',
+          'C:\\Users\\Alice\\Pictures',
+          'C:\\Users\\Alice\\Desktop',
+          'C:\\Users\\Alice\\OneDrive\\Pictures',
+        ].includes(candidate)
+      ) {
+        return;
+      }
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    },
+    statImpl: async (candidate) => ({
+      isDirectory: () => candidate !== 'C:\\Users\\Alice\\Desktop',
+    }),
+  });
+  assert.deepEqual(
+    winRoots.roots.map((r) => r.path),
+    ['C:\\', 'E:\\'],
+  );
+  assert.deepEqual(
+    winRoots.shortcuts.map((s) => s.label),
+    ['Pictures', 'Home', 'OneDrive Pictures'],
+  );
+
+  const mockWinDirents = [
+    { name: 'Photos 10', isDirectory: () => true },
+    { name: 'Photos 2', isDirectory: () => true },
+    { name: '$Recycle.Bin', isDirectory: () => true },
+    { name: 'System Volume Information', isDirectory: () => true },
+    { name: 'Recovery', isDirectory: () => true },
+    { name: 'readme.txt', isDirectory: () => false },
+  ];
+  const winBrowseNested = await browseDirectory('C:\\Users\\Alice', {
+    platform: 'win32',
+    includeRoots: false,
+    statImpl: async () => ({ isDirectory: () => true }),
+    readdirImpl: async () => mockWinDirents,
+  });
+  assert.equal(winBrowseNested.platform, 'win32');
+  assert.equal(winBrowseNested.currentPath, 'C:\\Users\\Alice');
+  assert.equal(winBrowseNested.parentPath, 'C:\\Users');
+  assert.equal(winBrowseNested.roots, null);
+  assert.equal(winBrowseNested.shortcuts, null);
+  assert.deepEqual(
+    winBrowseNested.directories.map((d) => d.path),
+    ['C:\\Users\\Alice\\Photos 2', 'C:\\Users\\Alice\\Photos 10'],
+  );
+  assert.equal(winBrowseNested.breadcrumbs[0].path, 'C:\\');
+
+  const winBrowseRoot = await browseDirectory('C:', {
+    platform: 'win32',
+    showHidden: true,
+    includeRoots: false,
+    statImpl: async () => ({ isDirectory: () => true }),
+    readdirImpl: async () => mockWinDirents,
+  });
+  assert.equal(winBrowseRoot.currentPath, 'C:\\');
+  assert.equal(winBrowseRoot.parentPath, null);
+  assert.ok(winBrowseRoot.directories.some((d) => d.name === '$Recycle.Bin'));
+  assert.ok(winBrowseRoot.directories.some((d) => d.name === 'System Volume Information'));
+
+  const hugeDirents = Array.from({ length: 2005 }, (_, i) => ({
+    name: `Dir_${i}`,
+    isDirectory: () => true,
+  }));
+  const truncatedBrowse = await browseDirectory('/many', {
+    platform: 'posix',
+    includeRoots: false,
+    statImpl: async () => ({ isDirectory: () => true }),
+    readdirImpl: async () => hugeDirents,
+  });
+  assert.equal(truncatedBrowse.truncated, true);
+  assert.equal(truncatedBrowse.totalDirectories, 2005);
+  assert.equal(truncatedBrowse.directories.length, 2000);
+
+  await assert.rejects(
+    () =>
+      browseDirectory(tempRoot, {
+        includeRoots: false,
+        statImpl: async () => {
+          throw Object.assign(new Error('denied'), { code: 'EACCES' });
+        },
+      }),
+    (err) => err.statusCode === 403,
+  );
+  await assert.rejects(
+    () =>
+      browseDirectory(tempRoot, {
+        includeRoots: false,
+        statImpl: async () => {
+          throw Object.assign(new Error('io error'), { code: 'EIO' });
+        },
+      }),
+    (err) => err.statusCode === 400,
+  );
+  await assert.rejects(
+    () =>
+      browseDirectory(tempRoot, {
+        includeRoots: false,
+        readdirImpl: async () => {
+          throw Object.assign(new Error('denied'), { code: 'EPERM' });
+        },
+      }),
+    (err) => err.statusCode === 403,
+  );
+  await assert.rejects(
+    () =>
+      browseDirectory(tempRoot, {
+        includeRoots: false,
+        readdirImpl: async () => {
+          throw Object.assign(new Error('io error'), { code: 'EIO' });
+        },
+      }),
+    (err) => err.statusCode === 400,
+  );
+
+  const app = createCompanionApp({ dataDir });
+  const { port } = await app.start(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    assert.equal((await fetch(`${base}/api/fs/browse`, { headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+    assert.equal((await fetch(`${base}/api/fs/browse`, { headers: { 'Sec-Fetch-Site': 'same-site' } })).status, 403);
+    const noCorsRes = await rawHttpRequest({
+      port,
+      reqPath: '/api/fs/browse',
+      headers: { Host: `127.0.0.1:${port}`, 'Sec-Fetch-Mode': 'no-cors' },
+    });
+    assert.equal(noCorsRes.status, 403);
+    assert.equal((await fetch(`${base}/api/fs/browse`, { headers: { Origin: 'https://evil.example' } })).status, 403);
+    const rebindRes = await rawHttpRequest({ port, reqPath: '/api/fs/browse', headers: { Host: 'evil.example' } });
+    assert.equal(rebindRes.status, 403);
+
+    assert.equal((await fetch(`${base}/api/fs/browse`, { headers: { 'Sec-Fetch-Site': 'same-origin' } })).status, 200);
+    const defaultRes = await fetch(`${base}/api/fs/browse`, { headers: { 'Sec-Fetch-Site': 'none' } });
+    assert.equal(defaultRes.status, 200);
+    const defaultData = await defaultRes.json();
+    assert.ok(defaultData.currentPath);
+    assert.ok(Array.isArray(defaultData.roots));
+    assert.ok(Array.isArray(defaultData.breadcrumbs));
+    assert.equal(defaultData.platform, process.platform);
+
+    const listRes = await fetch(
+      `${base}/api/fs/browse?path=${encodeURIComponent(tempRoot)}&includeRoots=false`,
+    );
+    assert.equal(listRes.status, 200);
+    const listData = await listRes.json();
+    assert.equal(listData.currentPath, tempRoot);
+    assert.equal(listData.parentPath, path.dirname(tempRoot));
+    assert.equal(listData.roots, null);
+    assert.equal(listData.shortcuts, null);
+    const names = listData.directories.map((d) => d.name);
+    assert.ok(names.indexOf('Folder 2') < names.indexOf('Folder 10'));
+    assert.equal(names.includes('.secret-folder'), false);
+    assert.equal(names.includes('photo.jpg'), false);
+    assert.equal(names.includes('LinkedDir'), false);
+
+    const hiddenRes = await fetch(
+      `${base}/api/fs/browse?path=${encodeURIComponent(tempRoot)}&showHidden=true&refreshRoots=true`,
+    );
+    assert.equal(hiddenRes.status, 200);
+    const hiddenData = await hiddenRes.json();
+    assert.ok(Array.isArray(hiddenData.roots));
+    assert.ok(hiddenData.directories.some((d) => d.name === '.secret-folder'));
+    assert.equal(
+      hiddenData.directories.some((d) => d.name === 'LinkedDir'),
+      false,
+    );
+
+    const rootDirRes = await fetch(`${base}/api/fs/browse?path=${encodeURIComponent(path.parse(tempRoot).root)}&includeRoots=false`);
+    assert.equal(rootDirRes.status, 200);
+    assert.equal((await rootDirRes.json()).parentPath, null);
+
+    assert.equal(
+      (await fetch(`${base}/api/fs/browse?path=${encodeURIComponent(path.join(tempRoot, 'DoesNotExist'))}`)).status,
+      404,
+    );
+    assert.equal((await fetch(`${base}/api/fs/browse?path=${encodeURIComponent(brokenLink)}`)).status, 404);
+    assert.equal((await fetch(`${base}/api/fs/browse?path=${encodeURIComponent(regularFile)}`)).status, 400);
+    assert.equal((await fetch(`${base}/api/fs/browse?path=${encodeURIComponent(fileLink)}`)).status, 400);
+  } finally {
+    await app.close();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});

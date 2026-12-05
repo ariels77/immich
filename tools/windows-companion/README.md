@@ -45,9 +45,9 @@ This opens `http://127.0.0.1:3005` in your browser (bound strictly to localhost)
 ### 3. Configure & Run
 
 1. Go to **Settings**:
-   - Add your PC media folders using standard Windows paths (e.g., `C:\Users\<you>\Pictures` — pasted Explorer quotes are stripped automatically).
-   - Put `C:\Users\<you>\Pictures` first under **Preferred Folders to Keep**.
-   - Add your external backup drive root (e.g., `E:\PhotoBackup`).
+   - Add your PC media folders using the **Browse Folders…** multi-folder pop-up picker or by pasting standard Windows paths (e.g., `C:\Users\<you>\Pictures` — pasted Explorer quotes are stripped automatically).
+   - Put `C:\Users\<you>\Pictures` first under **Preferred Folders to Keep** (or select via **Browse Folders…**).
+   - Add your external backup drive root (e.g., `E:\PhotoBackup`) via **Browse Folders…** or manually.
    - Optionally enter your Immich URL (`http://localhost:2283`), API key (stored locally with `0600` permissions and never returned back in plaintext), and container-to-Windows path mappings (e.g., `/mnt/media/my-pictures => C:\Users\<you>\Pictures`), then click **Test Connection**.
 2. Click **Scan All** on the Overview page.
 3. Review **Exact Duplicates**, **Visual Duplicates**, **Backup Validation**, **Soft-Deleted**, and **Audit Log**.

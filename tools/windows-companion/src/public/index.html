@@ -313,15 +313,51 @@
           <form id="settings-form" class="settings-grid">
             <div class="card">
               <h2>PC Media Folders (Scanned Recursively)</h2>
-              <label class="field-label" for="cfg-source-folders">PC Source Folders (one per line)</label>
+              <div class="field-label-row">
+                <label class="field-label" for="cfg-source-folders">PC Source Folders (one per line)</label>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-xs btn-browse-folders"
+                  id="btn-browse-source-folders"
+                  data-target-input="cfg-source-folders"
+                  data-picker-mode="multi"
+                  data-picker-title="Select PC Source Folders"
+                >
+                  Browse Folders…
+                </button>
+              </div>
               <p class="muted">For example <code>C:\Users\You\Pictures</code> and any other folders with scattered photos.</p>
               <textarea id="cfg-source-folders" class="textarea mt-sm" rows="5" placeholder="C:\Users\You\Pictures&#10;C:\Users\You\Desktop\OldPhotos&#10;D:\CameraImports"></textarea>
 
-              <label class="field-label mt-lg" for="cfg-preferred-folders">Preferred Folders to Keep (Highest Priority First)</label>
+              <div class="field-label-row mt-lg">
+                <label class="field-label" for="cfg-preferred-folders">Preferred Folders to Keep (Highest Priority First)</label>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-xs btn-browse-folders"
+                  id="btn-browse-preferred-folders"
+                  data-target-input="cfg-preferred-folders"
+                  data-picker-mode="multi"
+                  data-picker-title="Select Preferred Folders to Keep"
+                >
+                  Browse Folders…
+                </button>
+              </div>
               <p class="muted">When exact duplicates exist, copies inside these folders are automatically kept first.</p>
               <textarea id="cfg-preferred-folders" class="textarea mt-sm" rows="3" placeholder="C:\Users\You\Pictures"></textarea>
 
-              <label class="field-label mt-lg" for="cfg-backup-folders">External Backup Drive Folders</label>
+              <div class="field-label-row mt-lg">
+                <label class="field-label" for="cfg-backup-folders">External Backup Drive Folders</label>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-xs btn-browse-folders"
+                  id="btn-browse-backup-folders"
+                  data-target-input="cfg-backup-folders"
+                  data-picker-mode="multi"
+                  data-picker-title="Select External Backup Drive Folders"
+                >
+                  Browse Folders…
+                </button>
+              </div>
               <p class="muted">One backup root per line, e.g. <code>E:\PhotoBackup</code>. Safe if unplugged — cached index is preserved.</p>
               <textarea id="cfg-backup-folders" class="textarea mt-sm" rows="3" placeholder="E:\PhotoBackup"></textarea>
             </div>
@@ -334,7 +370,19 @@
                 <option value="recycle-bin" id="opt-recycle-bin">Windows Recycle Bin (Windows only)</option>
               </select>
 
-              <label class="field-label mt-md" for="cfg-quarantine-dir">Quarantine Directory</label>
+              <div class="field-label-row mt-md">
+                <label class="field-label" for="cfg-quarantine-dir">Quarantine Directory</label>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-xs btn-browse-folders"
+                  id="btn-browse-quarantine-dir"
+                  data-target-input="cfg-quarantine-dir"
+                  data-picker-mode="single"
+                  data-picker-title="Select Quarantine Directory"
+                >
+                  Browse Folder…
+                </button>
+              </div>
               <input type="text" id="cfg-quarantine-dir" class="input" placeholder="C:\Users\You\AppData\Local\immich-windows-companion\quarantine" />
 
               <label class="field-label mt-md" for="cfg-exclude-dirs">Extra Folder Names to Ignore (one per line)</label>
@@ -416,6 +464,57 @@
         <div class="confirm-footer">
           <button type="button" class="btn btn-secondary" id="confirm-modal-cancel">Cancel</button>
           <button type="button" class="btn btn-danger" id="confirm-modal-ok">Confirm</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="folder-picker-modal" class="lightbox hidden" role="dialog" aria-modal="true" aria-labelledby="folder-picker-title">
+      <div class="lightbox-backdrop" id="folder-picker-backdrop"></div>
+      <div class="folder-picker-dialog">
+        <div class="lightbox-header">
+          <strong id="folder-picker-title">Select Folders</strong>
+          <button type="button" class="btn btn-ghost btn-sm" id="folder-picker-close" aria-label="Close folder picker">✕</button>
+        </div>
+
+        <div class="folder-picker-nav">
+          <button type="button" class="btn btn-secondary btn-sm" id="folder-picker-up">↑ Up</button>
+          <input type="text" id="folder-picker-path" class="input mono" aria-label="Current folder path" placeholder="Enter folder path..." />
+          <button type="button" class="btn btn-secondary btn-sm" id="folder-picker-go">Go</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="folder-picker-select-current" aria-pressed="false">Select Current</button>
+        </div>
+
+        <div class="folder-picker-quick-bar">
+          <div class="folder-picker-quick" id="folder-picker-quick"></div>
+          <button type="button" class="btn btn-ghost btn-xs" id="folder-picker-refresh-roots" title="Refresh drives and shortcuts" aria-label="Refresh drives and shortcuts">↻ Drives</button>
+        </div>
+
+        <div class="folder-picker-subbar">
+          <nav class="folder-picker-breadcrumbs" id="folder-picker-breadcrumbs" aria-label="Folder breadcrumbs"></nav>
+          <div class="folder-picker-filters">
+            <input type="text" id="folder-picker-filter" class="input input-sm" aria-label="Filter subfolders" placeholder="Filter folders..." />
+            <label class="checkbox-label">
+              <input type="checkbox" id="folder-picker-show-hidden" />
+              <span>Hidden</span>
+            </label>
+          </div>
+        </div>
+
+        <div id="folder-picker-notice" class="status-banner status-warn hidden" role="status"></div>
+        <div id="folder-picker-error" class="status-banner status-err hidden" role="alert"></div>
+
+        <div class="folder-picker-list" id="folder-picker-list"></div>
+
+        <div class="folder-picker-selected-wrap">
+          <div class="folder-picker-selected-header">
+            <span id="folder-picker-selected-label" class="muted">Selected (0)</span>
+            <button type="button" class="btn btn-ghost btn-xs hidden" id="folder-picker-clear-all">Clear All</button>
+          </div>
+          <div class="folder-picker-chips" id="folder-picker-chips"></div>
+        </div>
+
+        <div class="confirm-footer">
+          <button type="button" class="btn btn-secondary" id="folder-picker-cancel">Cancel</button>
+          <button type="button" class="btn btn-primary" id="folder-picker-apply">Use Selected Folders</button>
         </div>
       </div>
     </div>
