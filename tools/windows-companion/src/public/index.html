@@ -58,12 +58,32 @@
       </aside>
 
       <main class="main-content">
-        <div id="scan-banner" class="scan-banner hidden" role="status" aria-live="polite">
-          <div class="scan-banner-info">
-            <strong id="scan-banner-title">Scanning folders...</strong>
-            <span id="scan-banner-detail" class="mono"></span>
+        <div id="scan-banner" class="scan-banner scan-banner-rich hidden">
+          <div class="scan-banner-top">
+            <div class="scan-title-wrap">
+              <span class="scan-pulse-dot" aria-hidden="true"></span>
+              <strong id="scan-banner-title">Scanning folders...</strong>
+              <span id="scan-banner-percent" class="pill pill-blue"></span>
+            </div>
+            <button type="button" class="btn btn-danger btn-sm" id="btn-cancel-scan">Cancel &amp; Save Progress</button>
           </div>
-          <button type="button" class="btn btn-danger btn-sm" id="btn-cancel-scan">Cancel Scan</button>
+          <progress id="scan-progress-bar" class="scan-progress-bar" max="100" aria-labelledby="scan-banner-title"></progress>
+          <div id="scan-banner-stats" class="scan-banner-stats"></div>
+          <div class="scan-banner-detail-row">
+            <span id="scan-banner-file-progress" class="scan-file-progress mono hidden"></span>
+            <span id="scan-banner-detail" class="scan-banner-detail mono"></span>
+          </div>
+        </div>
+
+        <div id="scan-resume-banner" class="scan-resume-banner hidden" role="status" aria-live="polite">
+          <div class="scan-banner-info">
+            <strong id="scan-resume-title">Previous scan stopped early</strong>
+            <span id="scan-resume-detail" class="muted"></span>
+          </div>
+          <div class="inline-controls">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-resume-scan">Resume Scan</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-dismiss-resume">Dismiss</button>
+          </div>
         </div>
 
         <div id="copy-banner" class="scan-banner hidden" role="status" aria-live="polite">

@@ -65,17 +65,24 @@ export class CompanionDatabase {
       CREATE TABLE IF NOT EXISTS scan_history (
         id TEXT PRIMARY KEY,
         scope TEXT NOT NULL,
+        requested_scope TEXT NOT NULL DEFAULT '',
         roots_json TEXT NOT NULL,
         started_at TEXT NOT NULL,
         finished_at TEXT,
+        discovered_files INTEGER NOT NULL DEFAULT 0,
         total_files INTEGER NOT NULL DEFAULT 0,
         hashed_files INTEGER NOT NULL DEFAULT 0,
         reused_files INTEGER NOT NULL DEFAULT 0,
         removed_files INTEGER NOT NULL DEFAULT 0,
+        processed_bytes INTEGER NOT NULL DEFAULT 0,
+        total_bytes INTEGER NOT NULL DEFAULT 0,
         error_count INTEGER NOT NULL DEFAULT 0,
         errors_json TEXT NOT NULL DEFAULT '[]',
         status TEXT NOT NULL
       );
+
+      CREATE INDEX IF NOT EXISTS idx_scan_history_scope
+        ON scan_history (scope);
 
       CREATE TABLE IF NOT EXISTS audit_logs (
         id TEXT PRIMARY KEY,
@@ -104,8 +111,21 @@ export class CompanionDatabase {
     `);
 
     const scanColumns = this.db.prepare('PRAGMA table_info(scan_history)').all();
-    if (!scanColumns.some((col) => col.name === 'errors_json')) {
+    const scanColNames = new Set(scanColumns.map((col) => col.name));
+    if (!scanColNames.has('errors_json')) {
       this.db.exec("ALTER TABLE scan_history ADD COLUMN errors_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!scanColNames.has('discovered_files')) {
+      this.db.exec('ALTER TABLE scan_history ADD COLUMN discovered_files INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!scanColNames.has('processed_bytes')) {
+      this.db.exec('ALTER TABLE scan_history ADD COLUMN processed_bytes INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!scanColNames.has('total_bytes')) {
+      this.db.exec('ALTER TABLE scan_history ADD COLUMN total_bytes INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!scanColNames.has('requested_scope')) {
+      this.db.exec("ALTER TABLE scan_history ADD COLUMN requested_scope TEXT NOT NULL DEFAULT ''");
     }
   }
 
@@ -246,25 +266,52 @@ export class CompanionDatabase {
       markSoftDeletePurged: this.db.prepare('UPDATE soft_deletes SET purged_at = ? WHERE id = ?'),
       insertScanRecord: this.db.prepare(
         `INSERT INTO scan_history (
-          id, scope, roots_json, started_at, finished_at, total_files,
-          hashed_files, reused_files, removed_files, error_count, errors_json, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, scope, requested_scope, roots_json, started_at, finished_at, discovered_files, total_files,
+          hashed_files, reused_files, removed_files, processed_bytes, total_bytes,
+          error_count, errors_json, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ),
+      updateScanProgress: this.db.prepare(
+        `UPDATE scan_history
+         SET discovered_files = ?, total_files = ?, hashed_files = ?,
+             reused_files = ?, removed_files = ?, processed_bytes = ?, total_bytes = ?,
+             error_count = ?
+         WHERE id = ? AND status = 'running'`,
       ),
       updateScanRecord: this.db.prepare(
         `UPDATE scan_history
-         SET finished_at = ?, total_files = ?, hashed_files = ?,
-             reused_files = ?, removed_files = ?, error_count = ?, errors_json = ?, status = ?
+         SET finished_at = ?, discovered_files = ?, total_files = ?, hashed_files = ?,
+             reused_files = ?, removed_files = ?, processed_bytes = ?, total_bytes = ?,
+             error_count = ?, errors_json = ?, status = ?
          WHERE id = ?`,
       ),
+      markInterruptedScans: this.db.prepare(
+        `UPDATE scan_history
+         SET status = 'interrupted', finished_at = COALESCE(finished_at, ?)
+         WHERE status = 'running'`,
+      ),
       getLatestScans: this.db.prepare(
-        `SELECT id, scope, roots_json AS rootsJson, started_at AS startedAt,
-                finished_at AS finishedAt, total_files AS totalFiles,
-                hashed_files AS hashedFiles, reused_files AS reusedFiles,
-                removed_files AS removedFiles, error_count AS errorCount,
-                errors_json AS errorsJson, status
+        `SELECT id, scope, requested_scope AS requestedScope, roots_json AS rootsJson, started_at AS startedAt,
+                finished_at AS finishedAt, discovered_files AS discoveredFiles,
+                total_files AS totalFiles, hashed_files AS hashedFiles,
+                reused_files AS reusedFiles, removed_files AS removedFiles,
+                processed_bytes AS processedBytes, total_bytes AS totalBytes,
+                error_count AS errorCount, errors_json AS errorsJson, status
          FROM scan_history
-         ORDER BY started_at DESC
+         ORDER BY rowid DESC
          LIMIT ?`,
+      ),
+      getLatestScanByScope: this.db.prepare(
+        `SELECT rowid AS rowId, id, scope, requested_scope AS requestedScope, roots_json AS rootsJson, started_at AS startedAt,
+                finished_at AS finishedAt, discovered_files AS discoveredFiles,
+                total_files AS totalFiles, hashed_files AS hashedFiles,
+                reused_files AS reusedFiles, removed_files AS removedFiles,
+                processed_bytes AS processedBytes, total_bytes AS totalBytes,
+                error_count AS errorCount, errors_json AS errorsJson, status
+         FROM scan_history
+         WHERE scope = ?
+         ORDER BY rowid DESC
+         LIMIT 1`,
       ),
       insertAuditLog: this.db.prepare(
         `INSERT INTO audit_logs (
@@ -452,30 +499,71 @@ export class CompanionDatabase {
     this.stmts.markSoftDeletePurged.run(timestamp, id);
   }
 
+  mapScanRow(row) {
+    if (!row) {
+      return null;
+    }
+    return {
+      ...row,
+      requestedScope: row.requestedScope || row.scope,
+      discoveredFiles: Number(row.discoveredFiles ?? 0),
+      totalFiles: Number(row.totalFiles ?? 0),
+      hashedFiles: Number(row.hashedFiles ?? 0),
+      reusedFiles: Number(row.reusedFiles ?? 0),
+      removedFiles: Number(row.removedFiles ?? 0),
+      processedBytes: Number(row.processedBytes ?? 0),
+      totalBytes: Number(row.totalBytes ?? 0),
+      errorCount: Number(row.errorCount ?? 0),
+      roots: JSON.parse(row.rootsJson),
+      errors: JSON.parse(row.errorsJson || '[]'),
+    };
+  }
+
   insertScanRecord(record) {
     this.stmts.insertScanRecord.run(
       record.id,
       record.scope,
+      record.requestedScope || record.scope,
       JSON.stringify(record.roots),
       record.startedAt,
       record.finishedAt ?? null,
+      record.discoveredFiles ?? 0,
       record.totalFiles ?? 0,
       record.hashedFiles ?? 0,
       record.reusedFiles ?? 0,
       record.removedFiles ?? 0,
+      record.processedBytes ?? 0,
+      record.totalBytes ?? 0,
       record.errorCount ?? 0,
       JSON.stringify(record.errors ?? []),
       record.status,
+    );
+  }
+
+  updateScanProgress(record) {
+    this.stmts.updateScanProgress.run(
+      record.discoveredFiles ?? 0,
+      record.totalFiles ?? 0,
+      record.hashedFiles ?? 0,
+      record.reusedFiles ?? 0,
+      record.removedFiles ?? 0,
+      record.processedBytes ?? 0,
+      record.totalBytes ?? 0,
+      record.errorCount ?? 0,
+      record.id,
     );
   }
 
   updateScanRecord(record) {
     this.stmts.updateScanRecord.run(
       record.finishedAt ?? null,
+      record.discoveredFiles ?? 0,
       record.totalFiles ?? 0,
       record.hashedFiles ?? 0,
       record.reusedFiles ?? 0,
       record.removedFiles ?? 0,
+      record.processedBytes ?? 0,
+      record.totalBytes ?? 0,
       record.errorCount ?? 0,
       JSON.stringify(record.errors ?? []),
       record.status,
@@ -483,12 +571,73 @@ export class CompanionDatabase {
     );
   }
 
+  markInterruptedScans(timestamp = new Date().toISOString()) {
+    const result = this.stmts.markInterruptedScans.run(timestamp);
+    return Number(result.changes || 0);
+  }
+
   getLatestScans(limit = 10) {
-    return this.stmts.getLatestScans.all(limit).map((row) => ({
-      ...row,
-      roots: JSON.parse(row.rootsJson),
-      errors: JSON.parse(row.errorsJson || '[]'),
-    }));
+    return this.stmts.getLatestScans.all(limit).map((row) => this.mapScanRow(row));
+  }
+
+  getLatestScanByScope(scope) {
+    return this.mapScanRow(this.stmts.getLatestScanByScope.get(scope));
+  }
+
+  getResumableScanSummary(eligibleScopes = ['source', 'backup']) {
+    const incompleteStatuses = new Set(['cancelled', 'interrupted', 'failed', 'unavailable']);
+    const latestByScope = new Map();
+    const incomplete = [];
+    for (const scope of eligibleScopes) {
+      const raw = this.stmts.getLatestScanByScope.get(scope);
+      const latest = this.mapScanRow(raw);
+      if (latest) {
+        const entry = { ...latest, rowId: Number(raw.rowId || 0) };
+        latestByScope.set(scope, entry);
+        if (incompleteStatuses.has(entry.status)) {
+          incomplete.push(entry);
+        }
+      }
+    }
+    if (incomplete.length === 0) {
+      return null;
+    }
+
+    const scopeSet = new Set(incomplete.map((item) => item.scope));
+    const incompleteSource = incomplete.find((item) => item.scope === 'source');
+    if (
+      incompleteSource &&
+      incompleteSource.requestedScope === 'all' &&
+      eligibleScopes.includes('backup') &&
+      !scopeSet.has('backup')
+    ) {
+      const latestBackup = latestByScope.get('backup');
+      if (!latestBackup || latestBackup.rowId < incompleteSource.rowId) {
+        scopeSet.add('backup');
+      }
+    }
+
+    const scopes = ['source', 'backup'].filter((s) => scopeSet.has(s));
+    const totalFiles = incomplete.reduce((sum, item) => sum + item.totalFiles, 0);
+    const discoveredFiles = incomplete.reduce((sum, item) => sum + item.discoveredFiles, 0);
+    const hashedFiles = incomplete.reduce((sum, item) => sum + item.hashedFiles, 0);
+    const reusedFiles = incomplete.reduce((sum, item) => sum + item.reusedFiles, 0);
+    const processedBytes = incomplete.reduce((sum, item) => sum + item.processedBytes, 0);
+    const totalBytes = incomplete.reduce((sum, item) => sum + item.totalBytes, 0);
+    const sortedByLatest = [...incomplete].sort((a, b) => b.rowId - a.rowId);
+    return {
+      scope: scopes.length > 1 ? 'all' : scopes[0],
+      scopes,
+      status: sortedByLatest[0].status,
+      indexedSoFar: totalFiles,
+      discoveredFiles,
+      hashedFiles,
+      reusedFiles,
+      processedBytes,
+      totalBytes,
+      startedAt: sortedByLatest[0].startedAt,
+      finishedAt: sortedByLatest[0].finishedAt,
+    };
   }
 
   insertAuditLog(entry) {

@@ -356,6 +356,7 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
   const resolvedDataDir = path.resolve(dataDir);
   const configStore = new ConfigStore(resolvedDataDir);
   const db = new CompanionDatabase(path.join(resolvedDataDir, 'companion.sqlite'));
+  db.markInterruptedScans();
   const auditLogger = new AuditLogger({
     db,
     logFilePath: path.join(resolvedDataDir, 'audit.log.jsonl'),
@@ -370,14 +371,51 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
   let activeCopyController = null;
   let activeCopyPromise = null;
   let activeSourceMutations = 0;
+  let isClosing = false;
 
-  function startScanJob(scope) {
+  function getEligibleScanScopes(config) {
+    const scopes = [];
+    if (Array.isArray(config.sourceFolders) && config.sourceFolders.length > 0) {
+      scopes.push('source');
+    }
+    if (Array.isArray(config.backupFolders) && config.backupFolders.length > 0) {
+      scopes.push('backup');
+    }
+    return scopes;
+  }
+
+  function resolveScopesForAll(config) {
+    const scopes = [];
+    if ((config.sourceFolders || []).length > 0 || db.getScopeStats('source').totalFiles > 0) {
+      scopes.push('source');
+    }
+    if ((config.backupFolders || []).length > 0 || db.getScopeStats('backup').totalFiles > 0) {
+      scopes.push('backup');
+    }
+    return scopes;
+  }
+
+  function startScanJob(scope, { resumed = false, scopesToRun: explicitScopes = null, config: loadedConfig = null } = {}) {
     const controller = new AbortController();
     activeScanController = controller;
+    const scopesToRun =
+      Array.isArray(explicitScopes) && explicitScopes.length > 0
+        ? explicitScopes
+        : scope === 'all'
+          ? ['source', 'backup']
+          : [scope];
+    const effectiveRequestedScope = scopesToRun.length > 1 ? 'all' : scopesToRun[0] || scope;
+    const startedAt = new Date().toISOString();
     activeScan = {
       running: true,
-      requestedScope: scope,
-      startedAt: new Date().toISOString(),
+      cancelling: false,
+      resumed: Boolean(resumed),
+      requestedScope: effectiveRequestedScope,
+      scopesToRun,
+      scopeIndex: 0,
+      scopeCount: scopesToRun.length,
+      startedAt,
+      lastUpdatedAt: startedAt,
       progress: null,
       results: [],
       error: null,
@@ -385,18 +423,24 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
 
     const jobPromise = (async () => {
       try {
-        const config = await configStore.load();
-        const scopesToRun = scope === 'all' ? ['source', 'backup'] : [scope];
+        const config = loadedConfig || (await configStore.load());
         const results = [];
 
-        for (const currentScope of scopesToRun) {
-          if (controller.signal.aborted) {
+        for (let idx = 0; idx < scopesToRun.length; idx += 1) {
+          const currentScope = scopesToRun[idx];
+          if (controller.signal.aborted && results.some((r) => r.status === 'cancelled')) {
             break;
+          }
+          if (activeScan) {
+            activeScan.scopeIndex = idx;
+            activeScan.progress = null;
+            activeScan.lastUpdatedAt = new Date().toISOString();
           }
           const roots = currentScope === 'source' ? config.sourceFolders : config.backupFolders;
           const result = await scanScope({
             db,
             scope: currentScope,
+            requestedScope: effectiveRequestedScope,
             roots,
             excludeDirNames: config.excludeDirNames,
             quarantineDir: config.quarantineDir,
@@ -404,6 +448,7 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
             onProgress: (progress) => {
               if (activeScan) {
                 activeScan.progress = progress;
+                activeScan.lastUpdatedAt = progress.lastUpdatedAt || new Date().toISOString();
               }
             },
           });
@@ -412,18 +457,24 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
             activeScan.results = results;
           }
         }
+        const finishedAt = new Date().toISOString();
         activeScan = {
           ...activeScan,
           running: false,
-          finishedAt: new Date().toISOString(),
+          cancelling: false,
+          finishedAt,
+          lastUpdatedAt: finishedAt,
           results,
         };
         return results;
       } catch (error) {
+        const finishedAt = new Date().toISOString();
         activeScan = {
           ...activeScan,
           running: false,
-          finishedAt: new Date().toISOString(),
+          cancelling: false,
+          finishedAt,
+          lastUpdatedAt: finishedAt,
           error: error?.message ?? String(error),
         };
         throw error;
@@ -557,7 +608,12 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
   }
 
   const isScanActiveForScope = (targetScope) =>
-    Boolean(activeScan?.running && (activeScan.requestedScope === 'all' || activeScan.requestedScope === targetScope));
+    Boolean(
+      activeScan?.running &&
+        (Array.isArray(activeScan.scopesToRun)
+          ? activeScan.scopesToRun.includes(targetScope)
+          : activeScan.requestedScope === 'all' || activeScan.requestedScope === targetScope),
+    );
 
   const getUrlOrigin = (rawUrl) => {
     try {
@@ -571,6 +627,9 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
     const method = req.method || 'GET';
 
     try {
+      if (isClosing) {
+        throw new HttpError(503, 'Server is shutting down');
+      }
       let parsedUrl;
       try {
         parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
@@ -696,6 +755,10 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
         const client = new ImmichClient({ url: config.immichUrl, apiKey: config.immichApiKey, fetchImpl });
         const immich = await client.getStatus();
 
+        const resumableScan = activeScan?.running
+          ? null
+          : db.getResumableScanSummary(getEligibleScanScopes(config));
+
         sendJson(res, 200, {
           platform: process.platform,
           sourceStats,
@@ -707,6 +770,7 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
           quarantine,
           auditSummary,
           activeScan,
+          resumableScan,
           activeCopyJob,
           latestScans: db.getLatestScans(6),
           immich,
@@ -720,32 +784,92 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
           sendError(res, 409, 'A scan is already running');
           return;
         }
-        const scope = ['source', 'backup', 'all'].includes(body.scope) ? body.scope : 'all';
-        if (activeCopyJob?.running && (scope === 'backup' || scope === 'all')) {
+        const resume = body.resume === true;
+        if (body.scope !== undefined && body.scope !== null && body.scope !== '') {
+          if (!['source', 'backup', 'all'].includes(body.scope)) {
+            sendError(res, 400, 'Invalid scan scope (expected source, backup, or all)');
+            return;
+          }
+        }
+        let scope = ['source', 'backup', 'all'].includes(body.scope) ? body.scope : null;
+        const config = await configStore.load();
+        if (isClosing) {
+          sendError(res, 503, 'Server is shutting down');
+          return;
+        }
+        if (activeScan?.running) {
+          sendError(res, 409, 'A scan is already running');
+          return;
+        }
+
+        let scopesToRun;
+        if (resume) {
+          const eligibleScopes = getEligibleScanScopes(config);
+          const candidateScopes =
+            scope === 'source' || scope === 'backup'
+              ? eligibleScopes.includes(scope)
+                ? [scope]
+                : []
+              : eligibleScopes;
+          const resumable = db.getResumableScanSummary(candidateScopes);
+          if (!resumable) {
+            sendError(res, 400, 'No interrupted or cancelled scan to resume');
+            return;
+          }
+          scope = resumable.scope;
+          scopesToRun = resumable.scopes;
+        } else {
+          if (!scope) {
+            scope = 'all';
+          }
+          if (scope === 'all') {
+            scopesToRun = resolveScopesForAll(config);
+            if (scopesToRun.length === 0) {
+              scopesToRun = ['source'];
+            }
+          } else {
+            scopesToRun = [scope];
+          }
+        }
+
+        if (activeCopyJob?.running && scopesToRun.includes('backup')) {
           sendError(res, 409, 'Cannot start a backup scan while a backup copy job is running');
           return;
         }
-        if (activeSourceMutations > 0 && (scope === 'source' || scope === 'all')) {
+        if (activeSourceMutations > 0 && scopesToRun.includes('source')) {
           sendError(res, 409, 'Cannot start a PC folder scan while soft-delete or restore is in progress');
           return;
         }
         const wait = parsedUrl.searchParams.get('wait') === 'true' || body.wait === true;
-        const jobPromise = startScanJob(scope);
+        const jobPromise = startScanJob(scope, { resumed: resume, scopesToRun, config });
 
         if (wait) {
           const results = await jobPromise;
-          sendJson(res, 200, { status: 'completed', results });
+          const overallStatus = results.some((r) => r.status === 'cancelled')
+            ? 'cancelled'
+            : results.some((r) => r.status === 'unavailable')
+              ? 'unavailable'
+              : 'completed';
+          sendJson(res, 200, { status: overallStatus, results });
           return;
         }
 
         jobPromise.catch(() => {});
-        sendJson(res, 202, { status: 'started', scope });
+        sendJson(res, 202, { status: 'started', scope: scopesToRun.length > 1 ? 'all' : scopesToRun[0], resumed: resume });
         return;
       }
 
       if (method === 'GET' && pathname === '/api/scan/status') {
+        let resumableScan = null;
+        if (!activeScan?.running) {
+          const config = await configStore.load();
+          if (!activeScan?.running) {
+            resumableScan = db.getResumableScanSummary(getEligibleScanScopes(config));
+          }
+        }
         sendJson(res, 200, {
           activeScan,
+          resumableScan,
           latestScans: db.getLatestScans(10),
         });
         return;
@@ -753,6 +877,9 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
 
       if (method === 'POST' && pathname === '/api/scan/cancel') {
         if (activeScanController) {
+          if (activeScan) {
+            activeScan.cancelling = true;
+          }
           activeScanController.abort();
           sendJson(res, 200, { cancelled: true });
           return;
@@ -1337,6 +1464,9 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
     }
   });
 
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+
   return {
     server,
     db,
@@ -1357,6 +1487,7 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
       });
     },
     async close() {
+      isClosing = true;
       if (activeScanController) {
         activeScanController.abort();
       }

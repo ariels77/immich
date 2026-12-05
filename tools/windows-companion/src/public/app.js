@@ -1,3 +1,23 @@
+const DISMISSED_RESUME_STORAGE_KEY = 'immichCompanion.dismissedResumeKey';
+
+function loadDismissedResumeKey() {
+  try {
+    return window.localStorage.getItem(DISMISSED_RESUME_STORAGE_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+function saveDismissedResumeKey(key) {
+  try {
+    if (key) {
+      window.localStorage.setItem(DISMISSED_RESUME_STORAGE_KEY, key);
+    } else {
+      window.localStorage.removeItem(DISMISSED_RESUME_STORAGE_KEY);
+    }
+  } catch {}
+}
+
 const state = {
   activeTab: 'overview',
   config: null,
@@ -27,8 +47,18 @@ const state = {
   auditLimit: 100,
   auditRequestSeq: 0,
   auditSearchTimer: null,
+  overviewRequestSeq: 0,
   scanPollTimer: null,
+  scanPollingActive: false,
+  scanPollSeq: 0,
+  scanPollFailures: 0,
   copyPollTimer: null,
+  isScanning: false,
+  scanStarting: false,
+  scanCancelRequested: false,
+  resumableScan: null,
+  dismissedResumeKey: loadDismissedResumeKey(),
+  lastScanFinishedAt: null,
   lastFocusedElement: null,
   confirmResolve: null,
   folderPicker: {
@@ -770,7 +800,11 @@ function copyTextToClipboard(text) {
 }
 
 function switchTab(tabName) {
+  const tabChanged = state.activeTab !== tabName;
   state.activeTab = tabName;
+  if (tabChanged) {
+    window.scrollTo(0, 0);
+  }
   document.querySelectorAll('.nav-item').forEach((btn) => {
     const active = btn.dataset.tab === tabName;
     btn.classList.toggle('active', active);
@@ -801,47 +835,391 @@ function switchTab(tabName) {
   }
 }
 
-function updateScanBanner(activeScan) {
-  const banner = document.getElementById('scan-banner');
-  if (!activeScan || !activeScan.running) {
+function formatDuration(ms) {
+  const totalSec = Math.max(0, Math.floor(Number(ms || 0) / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) {
+    return `${hours}h ${String(mins).padStart(2, '0')}m`;
+  }
+  if (mins > 0) {
+    return `${mins}m ${String(secs).padStart(2, '0')}s`;
+  }
+  return `${secs}s`;
+}
+
+function formatScopeLabel(scope) {
+  if (scope === 'source') {
+    return 'PC folders';
+  }
+  if (scope === 'backup') {
+    return 'Backup folders';
+  }
+  return 'PC & Backup folders';
+}
+
+function getResumableScanKey(resumable) {
+  if (!resumable) {
+    return null;
+  }
+  return `${resumable.scope}:${resumable.status}:${resumable.startedAt || ''}:${resumable.finishedAt || ''}`;
+}
+
+function updateScanButtonsState() {
+  const busy = Boolean(state.isScanning || state.scanStarting);
+  const hasSource = (state.config?.sourceFolders || []).length > 0;
+  const hasBackup = (state.config?.backupFolders || []).length > 0;
+  const btnSource = document.getElementById('btn-scan-source');
+  const btnBackup = document.getElementById('btn-scan-backup');
+  const btnAll = document.getElementById('btn-scan-all');
+  const btnBackupRescan = document.getElementById('btn-backup-rescan');
+  const btnResume = document.getElementById('btn-resume-scan');
+
+  if (btnSource) {
+    btnSource.disabled = busy || !hasSource;
+  }
+  if (btnBackup) {
+    btnBackup.disabled = busy || !hasBackup;
+  }
+  if (btnAll) {
+    btnAll.disabled = busy || (!hasSource && !hasBackup);
+  }
+  if (btnBackupRescan) {
+    btnBackupRescan.disabled = busy || (!hasSource && !hasBackup);
+  }
+  if (btnResume) {
+    btnResume.disabled = busy;
+  }
+}
+
+function renderScanStats(parts) {
+  const statsEl = document.getElementById('scan-banner-stats');
+  if (!statsEl) {
+    return;
+  }
+  statsEl.innerHTML = parts.map((part) => `<span class="scan-stat">${escapeHtml(part)}</span>`).join('');
+}
+
+function stopScanPolling() {
+  if (state.scanPollTimer) {
+    clearTimeout(state.scanPollTimer);
+    state.scanPollTimer = null;
+  }
+  state.scanPollingActive = false;
+  state.scanPollSeq += 1;
+  state.scanPollFailures = 0;
+}
+
+function moveFocusToActiveTabFallback(preferredElement = null) {
+  if (preferredElement && !preferredElement.disabled && !preferredElement.closest('.hidden') && preferredElement.offsetParent !== null) {
+    preferredElement.focus();
+    return;
+  }
+  const activePanel = document.querySelector('.tab-panel.active');
+  const fallback =
+    activePanel?.querySelector('button:not(:disabled), [href], input:not(:disabled)') ||
+    document.querySelector('.nav-item.active');
+  if (fallback && typeof fallback.focus === 'function') {
+    fallback.focus();
+  }
+}
+
+function updateResumeBanner(resumableScan, activeScan) {
+  const banner = document.getElementById('scan-resume-banner');
+  if (!banner) {
+    return;
+  }
+  const key = getResumableScanKey(resumableScan);
+  if (activeScan?.running || !resumableScan || (key && state.dismissedResumeKey === key)) {
+    const focusInside = banner.contains(document.activeElement);
     banner.classList.add('hidden');
-    if (state.scanPollTimer) {
-      clearInterval(state.scanPollTimer);
-      state.scanPollTimer = null;
-      if (activeScan?.error) {
-        showToast(`Scan failed: ${activeScan.error}`);
-      } else if (Array.isArray(activeScan?.results)) {
-        const totalErrors = activeScan.results.reduce((sum, r) => sum + (r.errors?.length || 0), 0);
-        if (totalErrors > 0) {
-          showToast(`Scan finished with ${totalErrors} read error(s) — see Recent Scan History.`);
-        }
-      }
+    if (focusInside) {
+      const cancelBtn = activeScan?.running ? document.getElementById('btn-cancel-scan') : null;
+      moveFocusToActiveTabFallback(cancelBtn);
+    }
+    return;
+  }
+
+  const scopeLabel = formatScopeLabel(resumableScan.scope);
+  const statusVerb =
+    resumableScan.status === 'cancelled'
+      ? 'was cancelled'
+      : resumableScan.status === 'interrupted'
+        ? 'was interrupted'
+        : resumableScan.status === 'unavailable'
+          ? 'could not reach configured folder(s)'
+          : 'stopped with an error';
+
+  document.getElementById('scan-resume-title').textContent = `Previous ${scopeLabel} scan ${statusVerb}`;
+  if (resumableScan.status === 'unavailable' && !resumableScan.indexedSoFar && !resumableScan.discoveredFiles) {
+    document.getElementById('scan-resume-detail').textContent =
+      'Configured folder(s) were disconnected or unavailable. Reconnect your drive and click Resume Scan — existing cache was preserved.';
+  } else {
+    const progressPart =
+      resumableScan.discoveredFiles > 0
+        ? `${Number(resumableScan.indexedSoFar).toLocaleString()} / ${Number(resumableScan.discoveredFiles).toLocaleString()} files indexed`
+        : `${Number(resumableScan.indexedSoFar).toLocaleString()} files indexed`;
+    const cachePart =
+      resumableScan.hashedFiles > 0
+        ? `${Number(resumableScan.hashedFiles).toLocaleString()} newly hashed saved to cache`
+        : 'existing cache preserved';
+    document.getElementById('scan-resume-detail').textContent =
+      `${progressPart} (${cachePart}). Resume to finish without re-hashing cached files.`;
+  }
+  banner.classList.remove('hidden');
+}
+
+function showScanCompletionToast(activeScan) {
+  if (!activeScan) {
+    return;
+  }
+  if (activeScan.error) {
+    showToast(`Scan failed: ${activeScan.error}`);
+    return;
+  }
+  const results = Array.isArray(activeScan.results) ? activeScan.results : [];
+  if (results.length === 0) {
+    return;
+  }
+  const anyCancelled = results.some((r) => r.status === 'cancelled');
+  const allUnavailable = results.every((r) => r.status === 'unavailable');
+  const anyUnavailable = results.some((r) => r.status === 'unavailable' || (r.unavailableRoots?.length || 0) > 0);
+  const totalIndexed = results.reduce((sum, r) => sum + Number(r.totalFiles || 0), 0);
+  const totalHashed = results.reduce((sum, r) => sum + Number(r.hashedFiles || 0), 0);
+  const totalReused = results.reduce((sum, r) => sum + Number(r.reusedFiles || 0), 0);
+  const totalErrors = results.reduce((sum, r) => sum + (r.errors?.length || 0), 0);
+
+  if (anyCancelled) {
+    showToast(
+      `Scan stopped — ${totalHashed.toLocaleString()} new hash(es) saved to cache (${totalReused.toLocaleString()} cached). Click Resume Scan anytime to continue.`,
+    );
+    return;
+  }
+  if (allUnavailable) {
+    showToast('Scan skipped — configured folder(s) are currently unavailable. Existing cache was preserved.');
+    return;
+  }
+  if (anyUnavailable) {
+    showToast(
+      `Scan finished with unavailable folder(s): ${totalIndexed.toLocaleString()} files indexed (${totalHashed.toLocaleString()} newly hashed, ${totalReused.toLocaleString()} cached).`,
+    );
+    return;
+  }
+  if (totalErrors > 0) {
+    showToast(`Scan finished with ${totalErrors} read error(s) — see Recent Scan History.`);
+    return;
+  }
+  showToast(
+    `Scan complete: ${totalIndexed.toLocaleString()} files (${totalHashed.toLocaleString()} newly hashed, ${totalReused.toLocaleString()} reused from cache)`,
+  );
+}
+
+function updateScanBanner(activeScan, resumableScan = undefined) {
+  const banner = document.getElementById('scan-banner');
+  const progressBar = document.getElementById('scan-progress-bar');
+  const percentEl = document.getElementById('scan-banner-percent');
+  const fileProgressEl = document.getElementById('scan-banner-file-progress');
+  const detailEl = document.getElementById('scan-banner-detail');
+  const cancelBtn = document.getElementById('btn-cancel-scan');
+
+  state.isScanning = Boolean(activeScan?.running);
+  if (resumableScan !== undefined) {
+    state.resumableScan = resumableScan;
+  }
+  updateScanButtonsState();
+
+  if (!activeScan || !activeScan.running) {
+    const focusInsideScanBanner = banner.contains(document.activeElement);
+    state.scanCancelRequested = false;
+    banner.classList.add('hidden');
+    banner.classList.remove('scan-banner-paused');
+    if (fileProgressEl) {
+      fileProgressEl.textContent = '';
+      fileProgressEl.classList.add('hidden');
+    }
+    if (cancelBtn) {
+      cancelBtn.disabled = false;
+      cancelBtn.textContent = 'Cancel & Save Progress';
+    }
+    updateResumeBanner(state.resumableScan, activeScan);
+    if (focusInsideScanBanner) {
+      moveFocusToActiveTabFallback(document.getElementById('btn-resume-scan'));
+    }
+    const hadPoller = Boolean(state.scanPollingActive || state.scanPollTimer);
+    stopScanPolling();
+    const finishedKey = activeScan?.finishedAt || null;
+    if (hadPoller && finishedKey && finishedKey !== state.lastScanFinishedAt) {
+      state.lastScanFinishedAt = finishedKey;
+      showScanCompletionToast(activeScan);
       refreshActiveTab();
     }
     return;
   }
 
   banner.classList.remove('hidden');
+  banner.classList.remove('scan-banner-paused');
+  if (cancelBtn) {
+    const cancelling = Boolean(activeScan.cancelling || state.scanCancelRequested);
+    cancelBtn.disabled = cancelling;
+    cancelBtn.textContent = cancelling ? 'Stopping & Saving…' : 'Cancel & Save Progress';
+  }
+  updateResumeBanner(state.resumableScan, activeScan);
+
   const p = activeScan.progress;
-  document.getElementById('scan-banner-title').textContent = p
-    ? `Scanning ${p.scope} folders... (${p.totalFiles} files indexed, ${p.hashedFiles} newly hashed, ${p.reusedFiles} cached${p.errorCount ? `, ${p.errorCount} errors` : ''})`
-    : `Starting ${activeScan.requestedScope} scan...`;
-  document.getElementById('scan-banner-detail').textContent = p?.currentPath || '';
+  const scopeStep =
+    activeScan.scopeCount > 1 ? `Step ${Math.min(activeScan.scopeIndex + 1, activeScan.scopeCount)}/${activeScan.scopeCount}: ` : '';
+  const verbPrefix = activeScan.resumed ? 'Resuming' : 'Scanning';
+  const currentScopeKey = p?.scope || activeScan.scopesToRun?.[activeScan.scopeIndex] || activeScan.requestedScope;
+  const scopeLabel = formatScopeLabel(currentScopeKey);
+
+  if (!p) {
+    document.getElementById('scan-banner-title').textContent = `${scopeStep}Starting ${scopeLabel} scan...`;
+    progressBar.removeAttribute('value');
+    percentEl.textContent = 'Starting…';
+    renderScanStats(['Preparing scan...']);
+    if (fileProgressEl) {
+      fileProgressEl.textContent = '';
+      fileProgressEl.classList.add('hidden');
+    }
+    detailEl.textContent = '';
+    detailEl.title = '';
+    return;
+  }
+
+  const elapsedMs =
+    typeof p.elapsedMs === 'number' && Number.isFinite(p.elapsedMs)
+      ? Math.max(0, p.elapsedMs)
+      : Math.max(0, Date.now() - Date.parse(activeScan.startedAt || p.lastUpdatedAt || new Date().toISOString()));
+  const staleSec = p.lastUpdatedAt ? Math.max(0, Math.floor((Date.now() - Date.parse(p.lastUpdatedAt)) / 1000)) : 0;
+  const activityText = staleSec <= 2 ? 'Active' : `Updated ${staleSec}s ago`;
+
+  if (p.phase === 'discovering') {
+    document.getElementById('scan-banner-title').textContent =
+      `${scopeStep}Discovering ${scopeLabel}... (${Number(p.discoveredFiles || 0).toLocaleString()} files · ${formatBytes(p.totalBytes || 0)})`;
+    progressBar.removeAttribute('value');
+    percentEl.textContent = 'Discovering…';
+    renderScanStats([`Elapsed: ${formatDuration(elapsedMs)}`, `Errors: ${Number(p.errorCount || 0)}`, activityText]);
+    if (fileProgressEl) {
+      fileProgressEl.textContent = '';
+      fileProgressEl.classList.add('hidden');
+    }
+    detailEl.textContent = p.currentPath || '';
+    detailEl.title = p.currentPath || '';
+    return;
+  }
+
+  const pct = typeof p.percent === 'number' && Number.isFinite(p.percent) ? Math.max(0, Math.min(100, p.percent)) : 0;
+  progressBar.setAttribute('value', String(pct));
+  const displayPct = p.phase === 'scanning' && pct < 100 ? Math.min(99, Math.floor(pct)) : Math.round(pct);
+  percentEl.textContent = `${displayPct}%`;
+
+  if (p.phase === 'finalizing') {
+    document.getElementById('scan-banner-title').textContent = `${scopeStep}Finalizing ${scopeLabel} index...`;
+  } else {
+    const fileCountText =
+      p.discoveredFiles > 0
+        ? `${Number(p.processedFiles || p.totalFiles || 0).toLocaleString()} / ${Number(p.discoveredFiles).toLocaleString()} files`
+        : `${Number(p.totalFiles || 0).toLocaleString()} files`;
+    const byteText =
+      p.totalBytes > 0 ? ` · ${formatBytes(p.processedBytes || 0)} / ${formatBytes(p.totalBytes)}` : '';
+    document.getElementById('scan-banner-title').textContent = `${scopeStep}${verbPrefix} ${scopeLabel} (${fileCountText}${byteText})`;
+  }
+
+  const statParts = [
+    `Newly hashed: ${Number(p.hashedFiles || 0).toLocaleString()}`,
+    `Cached: ${Number(p.reusedFiles || 0).toLocaleString()}`,
+  ];
+  if (p.filesPerSec > 0) {
+    statParts.push(`Rate: ${p.filesPerSec} files/s`);
+  }
+  if (p.bytesPerSec > 0) {
+    statParts.push(`Hash speed: ${formatBytes(p.bytesPerSec)}/s`);
+  }
+  statParts.push(`Elapsed: ${formatDuration(elapsedMs)}`);
+  if (typeof p.etaMs === 'number' && Number.isFinite(p.etaMs) && p.etaMs > 0 && pct < 100) {
+    statParts.push(`ETA: ~${formatDuration(p.etaMs)}`);
+  }
+  if (p.errorCount > 0) {
+    statParts.push(`Errors: ${Number(p.errorCount).toLocaleString()}`);
+  }
+  statParts.push(activityText);
+  renderScanStats(statParts);
+
+  if (fileProgressEl) {
+    if (p.phase === 'scanning' && p.currentFileSize >= 1024 * 1024 && p.currentFileBytes > 0) {
+      fileProgressEl.textContent = `${formatBytes(p.currentFileBytes)} / ${formatBytes(p.currentFileSize)}`;
+      fileProgressEl.classList.remove('hidden');
+    } else {
+      fileProgressEl.textContent = '';
+      fileProgressEl.classList.add('hidden');
+    }
+  }
+  detailEl.textContent = p.currentPath || '';
+  detailEl.title = p.currentPath || '';
 }
 
 function startScanPolling() {
-  if (state.scanPollTimer) {
+  if (state.scanPollingActive) {
     return;
   }
-  state.scanPollTimer = setInterval(async () => {
+  state.scanPollingActive = true;
+  state.scanPollFailures = 0;
+  const pollSeq = ++state.scanPollSeq;
+
+  const scheduleNext = (delayMs) => {
+    if (!state.scanPollingActive || pollSeq !== state.scanPollSeq) {
+      return;
+    }
+    state.scanPollTimer = setTimeout(pollOnce, delayMs);
+  };
+
+  const pollOnce = async () => {
+    state.scanPollTimer = null;
+    if (!state.scanPollingActive || pollSeq !== state.scanPollSeq) {
+      return;
+    }
     try {
       const data = await api('/api/scan/status');
-      updateScanBanner(data.activeScan);
+      if (!state.scanPollingActive || pollSeq !== state.scanPollSeq) {
+        return;
+      }
+      state.scanPollFailures = 0;
+      updateScanBanner(data.activeScan, data.resumableScan);
+      if (data.activeScan?.running && state.scanPollingActive && pollSeq === state.scanPollSeq) {
+        scheduleNext(350);
+      }
     } catch {
-      clearInterval(state.scanPollTimer);
-      state.scanPollTimer = null;
+      if (!state.scanPollingActive || pollSeq !== state.scanPollSeq) {
+        return;
+      }
+      state.scanPollFailures += 1;
+      const banner = document.getElementById('scan-banner');
+      if (state.scanPollFailures >= 5) {
+        const focusInsideScanBanner = Boolean(banner?.contains(document.activeElement));
+        stopScanPolling();
+        state.isScanning = false;
+        state.scanCancelRequested = false;
+        if (banner) {
+          banner.classList.add('hidden');
+          banner.classList.remove('scan-banner-paused');
+        }
+        updateScanButtonsState();
+        if (focusInsideScanBanner) {
+          moveFocusToActiveTabFallback();
+        }
+        showToast('Lost connection to companion server while polling scan progress.');
+        return;
+      }
+      if (state.scanPollFailures >= 2 && banner) {
+        banner.classList.add('scan-banner-paused');
+        renderScanStats(['Connection lost — retrying…']);
+      }
+      scheduleNext(state.scanPollFailures >= 2 ? 1000 : 600);
     }
-  }, 600);
+  };
+
+  scheduleNext(350);
 }
 
 function updateCopyBanner(activeCopyJob) {
@@ -891,15 +1269,54 @@ function startCopyPolling() {
   }, 500);
 }
 
-async function triggerScan(scope) {
+async function triggerScan(scope, { resume = false } = {}) {
+  if (state.scanStarting || state.isScanning) {
+    return;
+  }
+  const startedFromResume = Boolean(document.getElementById('scan-resume-banner')?.contains(document.activeElement));
+  let triggerFailed = false;
+  state.scanStarting = true;
+  state.scanCancelRequested = false;
+  updateScanButtonsState();
   try {
-    await api('/api/scan', { method: 'POST', body: JSON.stringify({ scope }) });
-    showToast(`Started ${scope} scan`);
+    const payload = resume ? (scope ? { scope, resume: true } : { resume: true }) : { scope };
+    const started = await api('/api/scan', { method: 'POST', body: JSON.stringify(payload) });
+    state.dismissedResumeKey = null;
+    saveDismissedResumeKey(null);
+    const activeScopeLabel = formatScopeLabel(started.scope || scope);
     const status = await api('/api/scan/status');
-    updateScanBanner(status.activeScan);
-    startScanPolling();
+    updateScanBanner(status.activeScan, status.resumableScan);
+    if (status.activeScan?.running) {
+      if (startedFromResume) {
+        moveFocusToActiveTabFallback(document.getElementById('btn-cancel-scan'));
+      }
+      showToast(resume ? `Resuming ${activeScopeLabel} scan (reusing cached hashes)` : `Started ${activeScopeLabel} scan`);
+      startScanPolling();
+    } else {
+      if (startedFromResume) {
+        moveFocusToActiveTabFallback();
+      }
+      if (status.activeScan?.finishedAt && status.activeScan.finishedAt !== state.lastScanFinishedAt) {
+        state.lastScanFinishedAt = status.activeScan.finishedAt;
+        showScanCompletionToast(status.activeScan);
+      }
+      refreshActiveTab();
+    }
   } catch (error) {
+    triggerFailed = true;
     showToast(error.message);
+    if (resume) {
+      try {
+        const status = await api('/api/scan/status');
+        updateScanBanner(status.activeScan, status.resumableScan);
+      } catch {}
+    }
+  } finally {
+    state.scanStarting = false;
+    updateScanButtonsState();
+    if (startedFromResume && triggerFailed) {
+      moveFocusToActiveTabFallback(document.getElementById('btn-resume-scan'));
+    }
   }
 }
 
@@ -953,8 +1370,12 @@ function updateImmichSidebar(immich) {
 }
 
 async function loadOverview() {
+  const reqId = ++state.overviewRequestSeq;
   try {
     const [overview, cfgRes] = await Promise.all([api('/api/overview'), api('/api/config')]);
+    if (reqId !== state.overviewRequestSeq) {
+      return;
+    }
     state.config = cfgRes.config;
     state.meta = cfgRes.meta;
     document.getElementById('open-immich-link').href = state.config.immichUrl || 'http://localhost:2283';
@@ -967,20 +1388,21 @@ async function loadOverview() {
       auditTotalCount: overview.auditSummary?.totalCount ?? 0,
     });
     updateImmichSidebar(overview.immich);
-    updateScanBanner(overview.activeScan);
-    if (overview.activeScan?.running) {
-      startScanPolling();
+    if (!state.scanStarting && !state.scanPollingActive) {
+      updateScanBanner(overview.activeScan, overview.resumableScan ?? null);
+      if (overview.activeScan?.running) {
+        startScanPolling();
+      }
     }
-    updateCopyBanner(overview.activeCopyJob);
-    if (overview.activeCopyJob?.running) {
-      startCopyPolling();
+    if (!state.copyPollTimer) {
+      updateCopyBanner(overview.activeCopyJob);
+      if (overview.activeCopyJob?.running) {
+        startCopyPolling();
+      }
     }
 
     const hasSource = (state.config.sourceFolders || []).length > 0;
-    const hasBackup = (state.config.backupFolders || []).length > 0;
-    document.getElementById('btn-scan-source').disabled = !hasSource;
-    document.getElementById('btn-scan-backup').disabled = !hasBackup;
-    document.getElementById('btn-scan-all').disabled = !hasSource && !hasBackup;
+    updateScanButtonsState();
 
     const onboardingEl = document.getElementById('overview-onboarding');
     if (!hasSource) {
@@ -1095,7 +1517,7 @@ async function loadOverview() {
               <tr>
                 <th>Scope</th>
                 <th>Status</th>
-                <th>Total Files</th>
+                <th>Progress</th>
                 <th>Hashed</th>
                 <th>Cached</th>
                 <th>Removed</th>
@@ -1110,9 +1532,20 @@ async function loadOverview() {
                   const statusClass =
                     scan.status === 'completed' && errCount === 0
                       ? 'pill-green'
-                      : scan.status === 'running' || (scan.status === 'completed' && errCount > 0)
-                        ? 'pill-yellow'
-                        : 'pill-red';
+                      : scan.status === 'running'
+                        ? 'pill-blue'
+                        : scan.status === 'cancelled' ||
+                            scan.status === 'interrupted' ||
+                            scan.status === 'unavailable' ||
+                            (scan.status === 'completed' && errCount > 0)
+                          ? 'pill-yellow'
+                          : 'pill-red';
+                  const indexed = Number(scan.totalFiles || 0);
+                  const discovered = Number(scan.discoveredFiles || 0);
+                  const progressCell =
+                    discovered > 0 && discovered !== indexed
+                      ? `${indexed.toLocaleString()} / ${discovered.toLocaleString()}`
+                      : indexed.toLocaleString();
                   const errCell =
                     errCount > 0 && Array.isArray(scan.errors) && scan.errors.length > 0
                       ? `<details class="error-details"><summary>${errCount} error(s)</summary><ul class="error-list">${scan.errors
@@ -1124,7 +1557,7 @@ async function loadOverview() {
                 <tr>
                   <td><strong>${escapeHtml(scan.scope)}</strong></td>
                   <td><span class="pill ${statusClass}">${escapeHtml(scan.status)}</span></td>
-                  <td>${Number(scan.totalFiles || 0).toLocaleString()}</td>
+                  <td>${progressCell}</td>
                   <td>${Number(scan.hashedFiles || 0).toLocaleString()}</td>
                   <td>${Number(scan.reusedFiles || 0).toLocaleString()}</td>
                   <td>${Number(scan.removedFiles || 0).toLocaleString()}</td>
@@ -1540,6 +1973,7 @@ async function loadBackupValidation(mode = 'reset') {
     });
     const report = await api(`/api/backup/validate?${params.toString()}`);
     state.backupReport = report;
+    updateScanButtonsState();
     if (mode === 'append-missing') {
       state.backupMissingItems = [...state.backupMissingItems, ...report.missingFromBackup];
     } else if (mode === 'append-relocated') {
@@ -2136,6 +2570,7 @@ async function saveSettings() {
   try {
     const res = await api('/api/config', { method: 'PUT', body: JSON.stringify(payload) });
     state.config = res.config;
+    updateScanButtonsState();
     document.getElementById('open-immich-link').href = state.config.immichUrl || 'http://localhost:2283';
     document.getElementById('cfg-immich-key').value = '';
     document.getElementById('cfg-clear-immich-key').checked = false;
@@ -2151,6 +2586,14 @@ async function saveSettings() {
     renderSettingsFeedback([], res.warnings || []);
     showToast(res.warnings?.length ? `Settings saved with ${res.warnings.length} warning(s)` : 'Settings saved');
     loadBadgesOnly();
+    if (!state.scanStarting && !state.scanPollingActive) {
+      try {
+        const scanStatus = await api('/api/scan/status');
+        if (!state.scanStarting && !state.scanPollingActive) {
+          updateScanBanner(scanStatus.activeScan, scanStatus.resumableScan);
+        }
+      } catch {}
+    }
   } catch (error) {
     renderSettingsFeedback([error.message], []);
     showToast(error.message);
@@ -2481,11 +2924,32 @@ function attachEventListeners() {
   document.getElementById('btn-scan-all').addEventListener('click', () => triggerScan('all'));
   document.getElementById('btn-backup-rescan').addEventListener('click', () => triggerScan('all'));
 
+  document.getElementById('btn-resume-scan').addEventListener('click', () => {
+    const scope = state.resumableScan?.scope || null;
+    triggerScan(scope, { resume: true });
+  });
+
+  document.getElementById('btn-dismiss-resume').addEventListener('click', () => {
+    state.dismissedResumeKey = getResumableScanKey(state.resumableScan);
+    saveDismissedResumeKey(state.dismissedResumeKey);
+    updateResumeBanner(state.resumableScan, null);
+  });
+
   document.getElementById('btn-cancel-scan').addEventListener('click', async () => {
+    if (state.scanCancelRequested) {
+      return;
+    }
+    const cancelBtn = document.getElementById('btn-cancel-scan');
+    state.scanCancelRequested = true;
+    cancelBtn.disabled = true;
+    cancelBtn.textContent = 'Stopping & Saving…';
     try {
       await api('/api/scan/cancel', { method: 'POST' });
-      showToast('Cancelling scan...');
+      showToast('Stopping scan and saving completed hashes to cache...');
     } catch (error) {
+      state.scanCancelRequested = false;
+      cancelBtn.disabled = false;
+      cancelBtn.textContent = 'Cancel & Save Progress';
       showToast(error.message);
     }
   });

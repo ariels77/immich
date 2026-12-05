@@ -217,7 +217,19 @@ export async function launchBrowserPage(startUrl) {
         }
         await new Promise((resolve) => setTimeout(resolve, 60));
       }
-      throw new Error(`Timed out waiting for: ${predicateExpr}`);
+      const diag = await evaluate(
+        `JSON.stringify({
+          activeTab: document.querySelector('.tab-panel.active')?.id || null,
+          toasts: document.querySelector('#toast-container')?.innerText || '',
+          pickerError: document.querySelector('#folder-picker-error')?.innerText || '',
+          kpiPc: document.querySelector('#kpi-pc-media')?.innerText || null,
+          scanBtnDisabled: document.querySelector('#btn-scan-all')?.disabled ?? null,
+          scanBannerHidden: document.querySelector('#scan-banner')?.classList.contains('hidden') ?? null,
+          isScanning: typeof state !== 'undefined' ? state.isScanning : null,
+          scanStarting: typeof state !== 'undefined' ? state.scanStarting : null,
+        })`,
+      ).catch(() => '{}');
+      throw new Error(`Timed out waiting for: ${predicateExpr} | diag=${diag} | errors=${JSON.stringify(errors)}`);
     };
 
     const navigate = async (url) => {

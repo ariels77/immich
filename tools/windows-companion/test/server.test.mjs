@@ -756,7 +756,7 @@ test('HTTP server blocks CSRF origins, cross-port CSRF, DNS rebinding, 413 paylo
     const badUriRes = await fetch(`${base}/api/quarantine/%E0%A4%A/restore`, { method: 'POST' });
     assert.equal(badUriRes.status, 400);
 
-    const [scanA, scanB, softDeleteDuringScan] = await Promise.all([
+    const [scanA, scanB] = await Promise.all([
       fetch(`${base}/api/scan`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -766,15 +766,16 @@ test('HTTP server blocks CSRF origins, cross-port CSRF, DNS rebinding, 413 paylo
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ scope: 'source' }),
-      }),
-      fetch(`${base}/api/soft-delete`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ paths: [formulaNamedFile] }),
       }),
     ]);
     const scanStatuses = [scanA.status, scanB.status].sort();
     assert.deepEqual(scanStatuses, [202, 409]);
+
+    const softDeleteDuringScan = await fetch(`${base}/api/soft-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: [path.join(sourceDir, 'bulk_0.jpg')] }),
+    });
     assert.ok(softDeleteDuringScan.status === 409 || softDeleteDuringScan.status === 200);
 
     for (let i = 0; i < 60; i += 1) {
@@ -1232,6 +1233,334 @@ test('GET /api/fs/browse and fs-utils browse helpers handle win32 paths, timeout
     assert.equal((await fetch(`${base}/api/fs/browse?path=${encodeURIComponent(brokenLink)}`)).status, 404);
     assert.equal((await fetch(`${base}/api/fs/browse?path=${encodeURIComponent(regularFile)}`)).status, 400);
     assert.equal((await fetch(`${base}/api/fs/browse?path=${encodeURIComponent(fileLink)}`)).status, 400);
+  } finally {
+    await app.close();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('HTTP server recovers interrupted scans on startup, exposes resumableScan, and supports POST /api/scan resume', async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-scan-resume-'));
+  const dataDir = path.join(tempRoot, 'data');
+  const sourceDir = path.join(tempRoot, 'Pictures');
+  const backupDir = path.join(tempRoot, 'Backup');
+
+  await mkdir(sourceDir, { recursive: true });
+  await mkdir(backupDir, { recursive: true });
+  await writeFile(path.join(sourceDir, 'one.jpg'), 'pic-one');
+  await writeFile(path.join(sourceDir, 'two.jpg'), 'pic-two');
+  await writeFile(path.join(backupDir, 'one.jpg'), 'pic-one');
+
+  const firstApp = createCompanionApp({ dataDir });
+  const { port: port1 } = await firstApp.start(0, '127.0.0.1');
+  const base1 = `http://127.0.0.1:${port1}`;
+
+  try {
+    await fetch(`${base1}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [sourceDir],
+        backupFolders: [backupDir],
+      }),
+    });
+
+    const noResumeRes = await fetch(`${base1}/api/scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resume: true }),
+    });
+    assert.equal(noResumeRes.status, 400);
+
+    await fetch(`${base1}/api/scan?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'backup' }),
+    });
+
+    firstApp.db.insertScanRecord({
+      id: 'orphaned-source-scan',
+      scope: 'source',
+      roots: [sourceDir],
+      startedAt: new Date().toISOString(),
+      discoveredFiles: 2,
+      totalFiles: 1,
+      hashedFiles: 1,
+      status: 'running',
+    });
+  } finally {
+    await firstApp.close();
+  }
+
+  const restartedApp = createCompanionApp({ dataDir });
+  const { port: port2 } = await restartedApp.start(0, '127.0.0.1');
+  const base2 = `http://127.0.0.1:${port2}`;
+
+  try {
+    const overview = await (await fetch(`${base2}/api/overview`)).json();
+    assert.ok(overview.resumableScan);
+    assert.equal(overview.resumableScan.scope, 'source');
+    assert.equal(overview.resumableScan.status, 'interrupted');
+    assert.equal(overview.resumableScan.indexedSoFar, 1);
+    assert.equal(overview.resumableScan.discoveredFiles, 2);
+
+    const statusBefore = await (await fetch(`${base2}/api/scan/status`)).json();
+    assert.equal(statusBefore.resumableScan.scope, 'source');
+
+    const resumeRes = await fetch(`${base2}/api/scan?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resume: true }),
+    });
+    assert.equal(resumeRes.status, 200);
+    const resumeData = await resumeRes.json();
+    assert.equal(resumeData.results.length, 1);
+    assert.equal(resumeData.results[0].scope, 'source');
+    assert.equal(resumeData.results[0].status, 'completed');
+    assert.equal(resumeData.results[0].totalFiles, 2);
+
+    const statusAfter = await (await fetch(`${base2}/api/scan/status`)).json();
+    assert.equal(statusAfter.resumableScan, null);
+  } finally {
+    await restartedApp.close();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('HTTP server enforces scan validation, active cancel, resume 409 locks, Scan All multi-scope resume, eligible-scope filtering, and unavailable status', async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-scan-api-'));
+  const dataDir = path.join(tempRoot, 'data');
+  const sourceDir = path.join(tempRoot, 'Pictures');
+  const backupDir = path.join(tempRoot, 'Backup');
+  const missingDrive = path.join(tempRoot, 'UnpluggedDrive');
+
+  await mkdir(sourceDir, { recursive: true });
+  await mkdir(backupDir, { recursive: true });
+
+  const largePayload = Buffer.alloc(4 * 1024 * 1024, 0x33);
+  for (let i = 0; i < 8; i += 1) {
+    await writeFile(path.join(sourceDir, `large_${i}.jpg`), largePayload);
+  }
+  for (let i = 0; i < 40; i += 1) {
+    await writeFile(path.join(sourceDir, `pic_${i}.jpg`), `photo-data-${i}`);
+  }
+  await writeFile(path.join(backupDir, 'backup_one.jpg'), 'backup-data-1');
+
+  const app = createCompanionApp({ dataDir });
+  const { port } = await app.start(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [sourceDir],
+        backupFolders: [],
+      }),
+    });
+
+    const badScopeRes = await fetch(`${base}/api/scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'bogus' }),
+    });
+    assert.equal(badScopeRes.status, 400);
+
+    const noResumableExplicit = await fetch(`${base}/api/scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'source', resume: true }),
+    });
+    assert.equal(noResumableExplicit.status, 400);
+
+    const sourceOnlyAllRes = await fetch(`${base}/api/scan?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'all' }),
+    });
+    assert.equal(sourceOnlyAllRes.status, 200);
+    const sourceOnlyAllData = await sourceOnlyAllRes.json();
+    assert.equal(sourceOnlyAllData.status, 'completed');
+    assert.equal(sourceOnlyAllData.results.length, 1);
+    assert.equal(sourceOnlyAllData.results[0].scope, 'source');
+
+    await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [sourceDir],
+        backupFolders: [backupDir],
+      }),
+    });
+
+    for (let i = 0; i < 8; i += 1) {
+      await writeFile(path.join(sourceDir, `fresh_${i}.jpg`), Buffer.alloc(6 * 1024 * 1024, 0x44 + i));
+    }
+
+    const startAsyncRes = await fetch(`${base}/api/scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'all' }),
+    });
+    assert.equal(startAsyncRes.status, 202);
+
+    const resumeWhileRunningRes = await fetch(`${base}/api/scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resume: true }),
+    });
+    assert.equal(resumeWhileRunningRes.status, 409);
+
+    const cancelActiveRes = await fetch(`${base}/api/scan/cancel`, { method: 'POST' });
+    assert.equal(cancelActiveRes.status, 200);
+    const cancelActiveData = await cancelActiveRes.json();
+    assert.equal(cancelActiveData.cancelled, true);
+
+    for (let i = 0; i < 100; i += 1) {
+      const st = await (await fetch(`${base}/api/scan/status`)).json();
+      if (!st.activeScan?.running) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+
+    const statusAfterCancel = await (await fetch(`${base}/api/scan/status`)).json();
+    assert.equal(statusAfterCancel.activeScan.running, false);
+    assert.ok(statusAfterCancel.resumableScan);
+    assert.equal(statusAfterCancel.resumableScan.status, 'cancelled');
+
+    const now = Date.now();
+    app.db.insertScanRecord({
+      id: 'all-step1-cancel',
+      scope: 'source',
+      requestedScope: 'all',
+      roots: [sourceDir],
+      startedAt: new Date(now + 1000).toISOString(),
+      finishedAt: new Date(now + 1100).toISOString(),
+      discoveredFiles: 56,
+      totalFiles: 10,
+      hashedFiles: 10,
+      status: 'cancelled',
+    });
+    const step1Status = await (await fetch(`${base}/api/scan/status`)).json();
+    assert.equal(step1Status.resumableScan.scope, 'all');
+    assert.deepEqual(step1Status.resumableScan.scopes, ['source', 'backup']);
+
+    const resumeAllRes = await fetch(`${base}/api/scan?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resume: true }),
+    });
+    assert.equal(resumeAllRes.status, 200);
+    const resumeAllData = await resumeAllRes.json();
+    assert.equal(resumeAllData.status, 'completed');
+    assert.equal(resumeAllData.results.length, 2);
+    assert.deepEqual(
+      resumeAllData.results.map((r) => r.scope),
+      ['source', 'backup'],
+    );
+
+    app.db.insertScanRecord({
+      id: 'all-step2-cancel',
+      scope: 'backup',
+      requestedScope: 'all',
+      roots: [backupDir],
+      startedAt: new Date(now + 2000).toISOString(),
+      finishedAt: new Date(now + 2100).toISOString(),
+      discoveredFiles: 5,
+      totalFiles: 1,
+      hashedFiles: 1,
+      status: 'cancelled',
+    });
+    const step2Status = await (await fetch(`${base}/api/scan/status`)).json();
+    assert.equal(step2Status.resumableScan.scope, 'backup');
+    assert.deepEqual(step2Status.resumableScan.scopes, ['backup']);
+
+    const copyPaths = Array.from({ length: 8 }, (_, idx) => path.join(sourceDir, `large_${idx}.jpg`));
+    const copyStartRes = await fetch(`${base}/api/backup/copy-missing`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: copyPaths, async: true }),
+    });
+    assert.equal(copyStartRes.status, 202);
+    const resumeDuringCopyRes = await fetch(`${base}/api/scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resume: true }),
+    });
+    assert.equal(resumeDuringCopyRes.status, 409);
+
+    for (let i = 0; i < 120; i += 1) {
+      const st = await (await fetch(`${base}/api/backup/copy-status`)).json();
+      if (!st.activeCopyJob?.running) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+
+    app.db.insertScanRecord({
+      id: 'both-cancelled-source',
+      scope: 'source',
+      requestedScope: 'source',
+      roots: [sourceDir],
+      startedAt: new Date(now + 3000).toISOString(),
+      finishedAt: new Date(now + 3100).toISOString(),
+      discoveredFiles: 56,
+      totalFiles: 5,
+      hashedFiles: 5,
+      status: 'cancelled',
+    });
+    const bothStatus = await (await fetch(`${base}/api/scan/status`)).json();
+    assert.equal(bothStatus.resumableScan.scope, 'all');
+    assert.deepEqual(bothStatus.resumableScan.scopes, ['source', 'backup']);
+
+    await fetch(`${base}/api/scan?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'source' }),
+    });
+    app.db.deleteScopeFilesNotInRoots('backup', []);
+    app.db.insertScanRecord({
+      id: 'backup-cancelled-then-removed',
+      scope: 'backup',
+      requestedScope: 'backup',
+      roots: [backupDir],
+      startedAt: new Date(now + 4000).toISOString(),
+      finishedAt: new Date(now + 4100).toISOString(),
+      discoveredFiles: 2,
+      totalFiles: 0,
+      hashedFiles: 0,
+      status: 'cancelled',
+    });
+    await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [sourceDir],
+        backupFolders: [],
+      }),
+    });
+    const filteredOutStatus = await (await fetch(`${base}/api/scan/status`)).json();
+    assert.equal(filteredOutStatus.resumableScan, null);
+
+    await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [sourceDir],
+        backupFolders: [missingDrive],
+      }),
+    });
+    const unavailableRes = await fetch(`${base}/api/scan?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'backup' }),
+    });
+    assert.equal(unavailableRes.status, 200);
+    const unavailableData = await unavailableRes.json();
+    assert.equal(unavailableData.status, 'unavailable');
+    assert.equal(unavailableData.results[0].status, 'unavailable');
   } finally {
     await app.close();
     await rm(tempRoot, { recursive: true, force: true });

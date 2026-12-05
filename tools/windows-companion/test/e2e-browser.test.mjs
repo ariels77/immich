@@ -142,6 +142,7 @@ test(
 
       await page.click('[data-tab="settings"]');
       await page.waitFor("document.querySelector('#tab-settings').classList.contains('active')");
+      await page.waitFor("document.querySelector('#settings-data-dir').innerText.length > 0");
 
       await page.setValue('#cfg-immich-url', 'not-a-valid-url');
       await page.click('#btn-save-settings');
@@ -215,7 +216,9 @@ test(
       await page.click('#folder-picker-show-hidden');
       await page.waitFor("document.querySelector('#folder-picker-list').innerText.includes('.hidden-folder')");
       await page.click('#folder-picker-show-hidden');
-      await page.waitFor("!document.querySelector('#folder-picker-list').innerText.includes('.hidden-folder')");
+      await page.waitFor(
+        "document.querySelector('#folder-picker-list').innerText.includes('MyPictures') && !document.querySelector('#folder-picker-list').innerText.includes('.hidden-folder')",
+      );
 
       await page.setValue('#folder-picker-path', path.join(tempRoot, 'MissingDirXYZ'));
       await page.evaluate(
@@ -230,10 +233,14 @@ test(
 
       await page.setValue('#folder-picker-path', tempRoot);
       await page.click('#folder-picker-go');
-      await page.waitFor("document.querySelector('#folder-picker-error').classList.contains('hidden')");
+      await page.waitFor(
+        "document.querySelector('#folder-picker-error').classList.contains('hidden') && document.querySelector('#folder-picker-list').innerText.includes('MyPictures')",
+      );
 
       await page.click('#folder-picker-refresh-roots');
-      await page.waitFor("document.querySelectorAll('.folder-quick-btn').length >= 1");
+      await page.waitFor(
+        "document.querySelectorAll('.folder-quick-btn').length >= 1 && document.querySelector('#folder-picker-list').innerText.includes('MyPictures')",
+      );
 
       await page.evaluate(
         "document.body.focus(); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));",
@@ -317,12 +324,18 @@ test(
       await page.waitFor("document.querySelector('#cfg-immich-key').value === ''");
       await page.waitFor("document.querySelector('#cfg-immich-key-status').innerText.includes('saved locally')");
 
+      await page.click('[data-tab="backup"]');
+      await page.waitFor("document.querySelector('#tab-backup').classList.contains('active')");
+      await page.waitFor("document.querySelector('#backup-status-banner').innerText.length > 0");
+      assert.equal(await page.evaluate("document.querySelector('#btn-backup-rescan').disabled"), false);
+
       await page.click('[data-tab="overview"]');
       await page.waitFor("document.querySelector('#sidebar-immich-label').innerText.includes('Immich v3.4.0 connected')");
 
       await page.click('#btn-scan-all');
       await page.waitFor("document.querySelector('#kpi-pc-media')?.innerText.trim() === '5'", 10_000);
       await page.waitFor("document.querySelector('#nav-badge-exact').innerText.trim() === '1'", 10_000);
+      await page.waitFor("!document.querySelector('#btn-scan-all').disabled", 10_000);
 
       await page.click('[data-tab="exact-duplicates"]');
       await page.waitFor("document.querySelectorAll('.dup-group').length === 1");
@@ -436,6 +449,76 @@ test(
       await page.setValue('#audit-action-filter', 'backup_copy');
       await page.waitFor("document.querySelector('#audit-summary-bar').innerText.includes('Showing 1 of 1')");
 
+      const liveBatchDir = path.join(myPictures, 'LiveScanBatch');
+      await mkdir(liveBatchDir, { recursive: true });
+      const videoBuf = Buffer.alloc(4 * 1024 * 1024, 0x2a);
+      for (let i = 0; i < 65; i += 1) {
+        videoBuf[0] = i & 0xff;
+        await writeFile(path.join(liveBatchDir, `clip_${String(i).padStart(3, '0')}.mp4`), videoBuf);
+      }
+
+      await page.click('[data-tab="overview"]');
+      await page.waitFor("document.querySelector('#tab-overview').classList.contains('active')");
+
+      await page.click('#btn-scan-source');
+      await page.waitFor("!document.querySelector('#scan-banner').classList.contains('hidden')", 10_000);
+      assert.equal(await page.evaluate("document.querySelector('#btn-scan-source').disabled"), true);
+      assert.equal(await page.evaluate("document.querySelector('#btn-scan-all').disabled"), true);
+      await page.waitFor("document.querySelector('#scan-progress-bar').hasAttribute('value')", 10_000);
+      await page.waitFor(
+        "document.querySelectorAll('#scan-banner-stats .scan-stat').length >= 3 && /Newly hashed:\\s*[1-9]/.test(document.querySelector('#scan-banner-stats').innerText)",
+        10_000,
+      );
+      await page.click('#btn-cancel-scan');
+      await page.waitFor("document.querySelector('#scan-banner').classList.contains('hidden')", 10_000);
+      await page.waitFor("!document.querySelector('#scan-resume-banner').classList.contains('hidden')", 10_000);
+      assert.ok((await page.getText('#scan-resume-title')).includes('was cancelled'));
+      assert.ok((await page.getText('#scan-resume-detail')).includes('files indexed'));
+
+      const cancelledBeforeResume = app.db.getLatestScanByScope('source');
+      assert.equal(cancelledBeforeResume.status, 'cancelled');
+      assert.ok(
+        cancelledBeforeResume.hashedFiles > 0,
+        `Expected cancelled scan to save hashedFiles > 0, got ${cancelledBeforeResume.hashedFiles}`,
+      );
+
+      await page.evaluate("(() => { const el = document.querySelector('#btn-resume-scan'); el.focus(); el.click(); })()");
+      await page.waitFor("document.querySelector('#scan-resume-banner').classList.contains('hidden')", 10_000);
+      assert.notEqual(await page.evaluate('document.activeElement?.tagName'), 'BODY');
+      await page.waitFor(
+        "document.querySelector('#scan-banner').classList.contains('hidden') && !document.querySelector('#btn-scan-source').disabled && Number((document.querySelector('#kpi-pc-media')?.innerText || '0').replaceAll(',', '')) >= 65",
+        20_000,
+      );
+
+      const resumedScan = app.db.getLatestScanByScope('source');
+      assert.equal(resumedScan.status, 'completed');
+      assert.ok(
+        resumedScan.reusedFiles >= cancelledBeforeResume.hashedFiles && resumedScan.reusedFiles > 0,
+        `Expected resumed scan to reuse >=${cancelledBeforeResume.hashedFiles} cached files, got ${resumedScan.reusedFiles}`,
+      );
+      const finalIndexed = Number((await page.getText('#kpi-pc-media')).replaceAll(',', ''));
+      assert.ok(finalIndexed >= 65, `Expected >=65 indexed PC files after resume, got ${finalIndexed}`);
+
+      for (let i = 65; i < 120; i += 1) {
+        videoBuf[0] = i & 0xff;
+        await writeFile(path.join(liveBatchDir, `clip_${String(i).padStart(3, '0')}.mp4`), videoBuf);
+      }
+
+      await page.click('#btn-scan-source');
+      await page.waitFor("!document.querySelector('#scan-banner').classList.contains('hidden')", 10_000);
+      await page.waitFor("document.querySelector('#scan-progress-bar').hasAttribute('value')", 10_000);
+      await page.click('#btn-cancel-scan');
+      await page.waitFor("document.querySelector('#scan-banner').classList.contains('hidden')", 10_000);
+      await page.waitFor("!document.querySelector('#scan-resume-banner').classList.contains('hidden')", 10_000);
+
+      await page.click('#btn-dismiss-resume');
+      await page.waitFor("document.querySelector('#scan-resume-banner').classList.contains('hidden')");
+      assert.equal(
+        await page.evaluate("document.querySelector('#scan-resume-banner').contains(document.activeElement)"),
+        false,
+      );
+      assert.ok(await page.evaluate("Boolean(window.localStorage.getItem('immichCompanion.dismissedResumeKey'))"));
+
       const frontendCov = await page.collectScriptCoverage('/app.js');
       assert.ok(frontendCov, 'Expected V8 coverage for /app.js');
       t.diagnostic(
@@ -443,6 +526,14 @@ test(
       );
       assert.ok(frontendCov.funcPercent >= 65, `Expected >=65% accurate app.js function coverage, got ${frontendCov.funcPercent}%`);
       assert.ok(frontendCov.bytePercent >= 60, `Expected >=60% accurate app.js byte coverage, got ${frontendCov.bytePercent}%`);
+
+      await page.navigate(baseUrl);
+      await page.waitFor("document.querySelector('#overview-scans').innerText.includes('cancelled')", 10_000);
+      assert.equal(
+        await page.evaluate("document.querySelector('#scan-resume-banner').classList.contains('hidden')"),
+        true,
+      );
+
       assert.deepEqual(page.getDialogs(), []);
       assert.deepEqual(page.getErrors(), []);
     } finally {
