@@ -1,0 +1,995 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { createCompanionApp } from '../src/server.mjs';
+
+function rawHttpRequest({ port, method = 'GET', reqPath = '/', headers = {}, body = null }) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: reqPath, method, headers }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => {
+        resolve({
+          status: res.statusCode,
+          headers: res.headers,
+          body: Buffer.concat(chunks).toString('utf8'),
+        });
+      });
+    });
+    req.on('error', reject);
+    if (body !== null) {
+      req.write(body);
+    }
+    req.end();
+  });
+}
+
+test('HTTP server covers end-to-end workflows, API key redaction, audit logs, async backup copy, Range previews, and domain errors', async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-http-'));
+  const dataDir = path.join(tempRoot, 'data');
+  const myPictures = path.join(tempRoot, 'MyPictures');
+  const scattered = path.join(tempRoot, 'Downloads');
+  const backupDir = path.join(tempRoot, 'ExternalDrive');
+  const unauthorizedBackup = path.join(tempRoot, 'OtherDrive');
+  const secretFile = path.join(tempRoot, 'secret.jpg');
+
+  await mkdir(myPictures, { recursive: true });
+  await mkdir(scattered, { recursive: true });
+  await mkdir(backupDir, { recursive: true });
+  await mkdir(unauthorizedBackup, { recursive: true });
+
+  const picKeep = path.join(myPictures, 'holiday.jpg');
+  const picDup = path.join(scattered, 'holiday.jpg');
+  const picNotBackedUp = path.join(myPictures, 'new, "quoted".jpg');
+  const nonMediaInSource = path.join(myPictures, 'private.txt');
+
+  await writeFile(picKeep, 'identical-holiday-bytes');
+  await writeFile(picDup, 'identical-holiday-bytes');
+  await writeFile(picNotBackedUp, 'brand-new-shot-bytes');
+  await writeFile(nonMediaInSource, 'not-an-image');
+  await writeFile(path.join(backupDir, 'holiday.jpg'), 'identical-holiday-bytes');
+  await writeFile(secretFile, 'not-allowed-bytes');
+
+  let immichScanCalls = 0;
+  const mockFetch = async (url, options = {}) => {
+    const u = String(url);
+    if (u.endsWith('/api/server/ping')) {
+      return new Response(JSON.stringify({ res: 'pong' }), { status: 200 });
+    }
+    if (u.endsWith('/api/server/version')) {
+      return new Response(JSON.stringify({ major: 3, minor: 4, patch: 0 }), { status: 200 });
+    }
+    if (u.endsWith('/api/libraries') && (!options.method || options.method === 'GET')) {
+      return new Response(
+        JSON.stringify([{ id: 'lib-1', name: 'My Pictures', assetCount: 2, importPaths: ['/mnt/media/my-pictures'] }]),
+        { status: 200 },
+      );
+    }
+    if (u.endsWith('/api/libraries/lib-1/scan') && options.method === 'POST') {
+      immichScanCalls += 1;
+      return new Response(null, { status: 204 });
+    }
+    if (u.endsWith('/api/duplicates')) {
+      return new Response(
+        JSON.stringify([
+          {
+            duplicateId: 'dup-visual-1',
+            suggestedKeepAssetIds: ['asset-1'],
+            assets: [
+              {
+                id: 'asset-1',
+                originalFileName: 'holiday.jpg',
+                originalPath: '/mnt/media/my-pictures/holiday.jpg',
+                libraryId: 'lib-1',
+                type: 'IMAGE',
+                isFavorite: true,
+                exifInfo: { fileSizeInByte: 23, exifImageWidth: 800, exifImageHeight: 600, make: 'Sony', model: 'A7' },
+              },
+              {
+                id: 'asset-2',
+                originalFileName: 'holiday.jpg',
+                originalPath: '/mnt/media/downloads/holiday.jpg',
+                libraryId: 'lib-1',
+                type: 'IMAGE',
+                exifInfo: { fileSizeInByte: 23, exifImageWidth: 800, exifImageHeight: 600 },
+              },
+            ],
+          },
+        ]),
+        { status: 200 },
+      );
+    }
+    if (u.includes('/api/assets/asset-1/thumbnail')) {
+      return new Response(Buffer.from('fake-jpeg'), {
+        status: 200,
+        headers: { 'content-type': 'image/jpeg' },
+      });
+    }
+    if (u.includes('/api/assets/bad-mime/thumbnail')) {
+      return new Response('<script>alert(1)</script>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    return new Response('Not found', { status: 404 });
+  };
+
+  const app = createCompanionApp({ dataDir, fetchImpl: mockFetch });
+  const { port } = await app.start(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const healthRes = await fetch(`${base}/api/health`);
+    assert.equal(healthRes.status, 200);
+    assert.equal(healthRes.headers.get('x-frame-options'), 'DENY');
+    assert.equal(healthRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal((await healthRes.json()).ok, true);
+
+    const htmlRes = await fetch(`${base}/`);
+    assert.equal(htmlRes.status, 200);
+    assert.match(htmlRes.headers.get('content-type'), /text\/html/);
+    assert.match(htmlRes.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+
+    const traversalRes = await fetch(`${base}/..%2f..%2fpackage.json`);
+    assert.equal(traversalRes.status, 403);
+
+    const unconfiguredVisual = await fetch(`${base}/api/duplicates/visual`);
+    assert.equal((await unconfiguredVisual.json()).configured, false);
+
+    const unconfiguredScan = await fetch(`${base}/api/immich/scan-libraries`, { method: 'POST' });
+    assert.equal(unconfiguredScan.status, 400);
+
+    const unconfiguredThumb = await fetch(`${base}/api/immich/thumbnail/asset-1`);
+    assert.equal(unconfiguredThumb.status, 400);
+
+    const noBackupCopy = await fetch(`${base}/api/backup/copy-missing`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: [picNotBackedUp] }),
+    });
+    assert.equal(noBackupCopy.status, 400);
+
+    const emptyCopy = await fetch(`${base}/api/backup/copy-missing`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: [] }),
+    });
+    assert.equal(emptyCopy.status, 400);
+
+    const saveRes = await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [myPictures, scattered],
+        preferredFolders: [myPictures],
+        backupFolders: [backupDir],
+        immichUrl: 'http://immich.local:2283',
+        immichApiKey: 'test-secret-key',
+        pathMappings: [
+          { containerPrefix: '/mnt/media/my-pictures', localPrefix: myPictures },
+          { containerPrefix: '/mnt/media/downloads', localPrefix: scattered },
+        ],
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+    const savedBody = await saveRes.json();
+    assert.equal(savedBody.config.immichApiKey, '');
+    assert.equal(savedBody.config.hasImmichApiKey, true);
+
+    const cfgRes = await fetch(`${base}/api/config`);
+    const cfgBody = await cfgRes.json();
+    assert.equal(cfgBody.config.sourceFolders.length, 2);
+    assert.equal(cfgBody.config.immichApiKey, '');
+    assert.equal(cfgBody.config.hasImmichApiKey, true);
+
+    const keepKeySave = await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [myPictures, scattered],
+        preferredFolders: [myPictures],
+        backupFolders: [backupDir],
+        immichUrl: 'http://immich.local:2283',
+        immichApiKey: '',
+        pathMappings: [
+          { containerPrefix: '/mnt/media/my-pictures', localPrefix: myPictures },
+          { containerPrefix: '/mnt/media/downloads', localPrefix: scattered },
+        ],
+      }),
+    });
+    assert.equal((await keepKeySave.json()).config.hasImmichApiKey, true);
+
+    const testConnRes = await fetch(`${base}/api/immich/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ immichUrl: 'http://immich.local:2283' }),
+    });
+    assert.equal(testConnRes.status, 200);
+    assert.equal((await testConnRes.json()).authValid, true);
+
+    const badTestConnRes = await fetch(`${base}/api/immich/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ immichUrl: 'javascript:alert(1)' }),
+    });
+    assert.equal(badTestConnRes.status, 400);
+
+    const scanRes = await fetch(`${base}/api/scan?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'all' }),
+    });
+    assert.equal(scanRes.status, 200);
+
+    const scanStatusRes = await fetch(`${base}/api/scan/status`);
+    const scanStatus = await scanStatusRes.json();
+    assert.equal(scanStatus.activeScan.running, false);
+    assert.ok(scanStatus.latestScans.length >= 2);
+
+    const cancelIdleRes = await fetch(`${base}/api/scan/cancel`, { method: 'POST' });
+    assert.equal((await cancelIdleRes.json()).cancelled, false);
+
+    const badgesRes = await fetch(`${base}/api/badges`);
+    const badges = await badgesRes.json();
+    assert.equal(badges.exactGroups, 1);
+    assert.equal(badges.missingBackupCount, 1);
+    assert.equal(badges.totalSourceFiles, 3);
+
+    const overviewRes = await fetch(`${base}/api/overview`);
+    const overview = await overviewRes.json();
+    assert.equal(overview.sourceStats.totalFiles, 3);
+    assert.equal(overview.duplicateSummary.totalGroups, 1);
+    assert.equal(overview.immich.connected, true);
+
+    const immichStatusRes = await fetch(`${base}/api/immich/status`);
+    assert.equal((await immichStatusRes.json()).authValid, true);
+
+    const manualImmichScan = await fetch(`${base}/api/immich/scan-libraries`, { method: 'POST' });
+    assert.equal((await manualImmichScan.json()).scanned.length, 1);
+
+    const exactNegativeLimit = await fetch(`${base}/api/duplicates/exact?limit=-5`);
+    const exactData = await exactNegativeLimit.json();
+    assert.equal(exactData.summary.limit, 1);
+    assert.equal(exactData.summary.totalGroups, 1);
+    assert.equal(exactData.groups[0].suggestedKeepPath, picKeep);
+
+    const visualRes = await fetch(`${base}/api/duplicates/visual`);
+    const visualData = await visualRes.json();
+    assert.equal(visualData.configured, true);
+    assert.equal(visualData.groups[0].assets[0].localPath, picKeep);
+    assert.equal(visualData.groups[0].assets[0].isPreferred, true);
+    assert.equal(visualData.groups[0].assets[1].localPath, picDup);
+
+    const thumbRes = await fetch(`${base}/api/immich/thumbnail/asset-1?size=preview`);
+    assert.equal(thumbRes.status, 200);
+    assert.match(thumbRes.headers.get('content-security-policy'), /sandbox/);
+    assert.equal(await thumbRes.text(), 'fake-jpeg');
+
+    const badMimeThumb = await fetch(`${base}/api/immich/thumbnail/bad-mime`);
+    assert.equal(badMimeThumb.status, 502);
+
+    const emptyDeleteRes = await fetch(`${base}/api/soft-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: [] }),
+    });
+    assert.equal(emptyDeleteRes.status, 400);
+
+    const softDeleteRes = await fetch(`${base}/api/soft-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: [picDup], reason: 'exact-duplicate' }),
+    });
+    const softDeleteData = await softDeleteRes.json();
+    assert.equal(softDeleteData.deleted.length, 1);
+    assert.equal(softDeleteData.immichScanTriggered, true);
+    assert.equal(immichScanCalls, 2);
+
+    const quarantineListRes = await fetch(`${base}/api/quarantine`);
+    const quarantineList = await quarantineListRes.json();
+    assert.equal(quarantineList.entries.length, 1);
+    assert.ok(quarantineList.quarantineDir);
+
+    const unknownRestore = await fetch(`${base}/api/quarantine/no-such-id/restore`, { method: 'POST' });
+    assert.equal(unknownRestore.status, 404);
+
+    const restoreOneRes = await fetch(
+      `${base}/api/quarantine/${encodeURIComponent(quarantineList.entries[0].id)}/restore`,
+      { method: 'POST' },
+    );
+    assert.equal(restoreOneRes.status, 200);
+    assert.equal((await restoreOneRes.json()).restoredPath, picDup);
+
+    const doubleRestore = await fetch(
+      `${base}/api/quarantine/${encodeURIComponent(quarantineList.entries[0].id)}/restore`,
+      { method: 'POST' },
+    );
+    assert.equal(doubleRestore.status, 409);
+
+    const exactAfterRestore = await (await fetch(`${base}/api/duplicates/exact`)).json();
+    assert.equal(exactAfterRestore.summary.totalGroups, 1);
+
+    const secondDelete = await (
+      await fetch(`${base}/api/soft-delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths: [picDup], reason: 'second-delete' }),
+      })
+    ).json();
+
+    const restoreBatchRes = await fetch(`${base}/api/quarantine/restore-batch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ batchId: secondDelete.batchId }),
+    });
+    assert.equal(restoreBatchRes.status, 200);
+    assert.equal((await restoreBatchRes.json()).restored.length, 1);
+
+    const thirdDelete = await (
+      await fetch(`${base}/api/soft-delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths: [picDup], reason: '=FORMULA_REASON' }),
+      })
+    ).json();
+    const deleteOneRes = await fetch(
+      `${base}/api/quarantine/${encodeURIComponent(thirdDelete.deleted[0].id)}`,
+      { method: 'DELETE' },
+    );
+    assert.equal(deleteOneRes.status, 200);
+    assert.ok((await deleteOneRes.json()).purgedAt);
+
+    const purgeAllRes = await fetch(`${base}/api/quarantine/purge-all`, { method: 'POST' });
+    assert.equal((await purgeAllRes.json()).purgedCount, 0);
+
+    const historyRes = await fetch(`${base}/api/quarantine?includeHistory=true`);
+    assert.equal((await historyRes.json()).entries.length, 3);
+    assert.ok(secondDelete.batchId);
+
+    const backupRes = await fetch(`${base}/api/backup/validate`);
+    const backupData = await backupRes.json();
+    assert.equal(backupData.summary.missingCount, 1);
+    assert.equal(backupData.missingFromBackup[0].path, picNotBackedUp);
+
+    const csvRes = await fetch(`${base}/api/backup/export?format=csv`);
+    assert.equal(csvRes.status, 200);
+    const csvText = await csvRes.text();
+    assert.ok(csvText.includes('MISSING_FROM_BACKUP'));
+    assert.ok(csvText.includes('""quoted""'));
+
+    const jsonExportRes = await fetch(`${base}/api/backup/export?format=json`);
+    assert.equal(jsonExportRes.status, 200);
+    assert.equal((await jsonExportRes.json()).summary.missingCount, 1);
+
+    const forbiddenCopyRes = await fetch(`${base}/api/backup/copy-missing`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: [picNotBackedUp], backupRoot: unauthorizedBackup }),
+    });
+    assert.equal(forbiddenCopyRes.status, 403);
+
+    const syncCopyRes = await fetch(`${base}/api/backup/copy-missing`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: [picNotBackedUp], targetSubfolder: 'Synced' }),
+    });
+    assert.equal(syncCopyRes.status, 200);
+    assert.equal((await syncCopyRes.json()).copied.length, 1);
+
+    const asyncCopyRes = await fetch(`${base}/api/backup/copy-missing`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: [picNotBackedUp], targetSubfolder: 'Synced', async: true }),
+    });
+    assert.equal(asyncCopyRes.status, 202);
+
+    let copyStatus;
+    for (let i = 0; i < 40; i += 1) {
+      copyStatus = await (await fetch(`${base}/api/backup/copy-status`)).json();
+      if (!copyStatus.activeCopyJob?.running) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(copyStatus.activeCopyJob.running, false);
+    assert.equal(copyStatus.activeCopyJob.result.skipped.length, 1);
+
+    const cancelCopyIdle = await fetch(`${base}/api/backup/copy-cancel`, { method: 'POST' });
+    assert.equal((await cancelCopyIdle.json()).cancelled, false);
+
+    const afterBackup = await (await fetch(`${base}/api/backup/validate`)).json();
+    assert.equal(afterBackup.summary.missingCount, 0);
+    assert.equal(afterBackup.summary.isFullyBackedUp, true);
+
+    const auditLogsRes = await fetch(`${base}/api/audit-logs`);
+    const auditLogs = await auditLogsRes.json();
+    assert.ok(auditLogs.totalCount >= 8);
+    assert.equal(auditLogs.summary.softDeleteCount, 3);
+    assert.equal(auditLogs.summary.restoreCount, 2);
+    assert.equal(auditLogs.summary.purgeCount, 1);
+    assert.equal(auditLogs.summary.backupCopyCount, 1);
+    assert.equal(auditLogs.summary.skippedCount, 1);
+    assert.equal('metadataJson' in auditLogs.entries[0], false);
+
+    const auditPaged = await (await fetch(`${base}/api/audit-logs?limit=2&offset=0`)).json();
+    assert.equal(auditPaged.entries.length, 2);
+    assert.equal(auditPaged.hasMore, true);
+
+    const auditStatusFiltered = await (await fetch(`${base}/api/audit-logs?status=skipped`)).json();
+    assert.equal(auditStatusFiltered.totalCount, 1);
+    assert.equal(auditStatusFiltered.entries[0].action, 'backup_copy');
+
+    const auditSearchWildcard = await (await fetch(`${base}/api/audit-logs?search=FORMULA_REASON`)).json();
+    assert.equal(auditSearchWildcard.totalCount, 2);
+
+    const auditSearchNoFalseMatch = await (await fetch(`${base}/api/audit-logs?search=FORMULAXREASON`)).json();
+    assert.equal(auditSearchNoFalseMatch.totalCount, 0);
+
+    const auditCsv = await (await fetch(`${base}/api/audit-logs/export?format=csv&action=soft_delete`)).text();
+    assert.ok(auditCsv.includes('soft_delete'));
+    assert.ok(auditCsv.includes("'=FORMULA_REASON"));
+    assert.equal(auditCsv.includes('backup_copy'), false);
+
+    const auditJson = await (await fetch(`${base}/api/audit-logs/export?format=json`)).json();
+    assert.equal(auditJson.totalCount, auditLogs.totalCount);
+
+    const auditJsonl = await (await fetch(`${base}/api/audit-logs/export?format=jsonl`)).text();
+    assert.equal(auditJsonl.trim().split('\n').length, auditLogs.totalCount);
+
+    const auditFileContent = await readFile(path.join(dataDir, 'audit.log.jsonl'), 'utf8');
+    assert.ok(auditFileContent.includes('"action":"backup_copy"'));
+
+    const missingParamPreview = await fetch(`${base}/api/preview`);
+    assert.equal(missingParamPreview.status, 400);
+
+    const headPreview = await fetch(`${base}/api/preview?path=${encodeURIComponent(picKeep)}`, { method: 'HEAD' });
+    assert.equal(headPreview.status, 200);
+    assert.equal(headPreview.headers.get('content-length'), String('identical-holiday-bytes'.length));
+
+    const allowedPreview = await fetch(`${base}/api/preview?path=${encodeURIComponent(picKeep)}`);
+    assert.equal(allowedPreview.status, 200);
+    assert.equal(await allowedPreview.text(), 'identical-holiday-bytes');
+
+    const rangePreview = await fetch(`${base}/api/preview?path=${encodeURIComponent(picKeep)}`, {
+      headers: { Range: 'bytes=0-8' },
+    });
+    assert.equal(rangePreview.status, 206);
+    assert.equal(await rangePreview.text(), 'identical');
+
+    const suffixRangePreview = await fetch(`${base}/api/preview?path=${encodeURIComponent(picKeep)}`, {
+      headers: { Range: 'bytes=-5' },
+    });
+    assert.equal(suffixRangePreview.status, 206);
+    assert.equal(await suffixRangePreview.text(), 'bytes');
+
+    const emptyRangePreview = await fetch(`${base}/api/preview?path=${encodeURIComponent(picKeep)}`, {
+      headers: { Range: 'bytes=-' },
+    });
+    assert.equal(emptyRangePreview.status, 416);
+
+    const badRangePreview = await fetch(`${base}/api/preview?path=${encodeURIComponent(picKeep)}`, {
+      headers: { Range: 'bytes=9999-10000' },
+    });
+    assert.equal(badRangePreview.status, 416);
+
+    const nonMediaPreview = await fetch(`${base}/api/preview?path=${encodeURIComponent(nonMediaInSource)}`);
+    assert.equal(nonMediaPreview.status, 403);
+
+    const forbiddenPreview = await fetch(`${base}/api/preview?path=${encodeURIComponent(secretFile)}`);
+    assert.equal(forbiddenPreview.status, 403);
+
+    const missingFilePreview = await fetch(
+      `${base}/api/preview?path=${encodeURIComponent(path.join(myPictures, 'missing.jpg'))}`,
+    );
+    assert.equal(missingFilePreview.status, 404);
+
+    const unknownMethodRes = await fetch(`${base}/api/unknown`, { method: 'PATCH' });
+    assert.equal(unknownMethodRes.status, 404);
+  } finally {
+    await app.close();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('HTTP server blocks CSRF origins, cross-port CSRF, DNS rebinding, 413 payloads, concurrent scans, symlink escapes, and CSV formulas', async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-sec-'));
+  const dataDir = path.join(tempRoot, 'data');
+  const sourceDir = path.join(tempRoot, 'Pictures');
+  const backupDir = path.join(tempRoot, 'Backup');
+  const outsideFile = path.join(tempRoot, 'outside.jpg');
+  const outsideDir = path.join(tempRoot, 'OutsideSecretDir');
+
+  await mkdir(sourceDir, { recursive: true });
+  await mkdir(backupDir, { recursive: true });
+  await mkdir(outsideDir, { recursive: true });
+  await writeFile(outsideFile, 'outside-secret-image');
+  await writeFile(path.join(outsideDir, 'secret2.jpg'), 'secret2');
+  const symlinkEscape = path.join(sourceDir, 'escape.jpg');
+  await symlink(outsideFile, symlinkEscape);
+  const dirSymlinkEscape = path.join(sourceDir, 'dir-escape');
+  await symlink(outsideDir, dirSymlinkEscape);
+  const formulaNamedFile = path.join(sourceDir, '=SUM(A1).jpg');
+  await writeFile(formulaNamedFile, 'formula-image-bytes');
+
+  for (let i = 0; i < 40; i += 1) {
+    await writeFile(path.join(sourceDir, `bulk_${i}.jpg`), `bulk-content-${i}`);
+  }
+
+  const backupSymlinkEscape = path.join(backupDir, 'escaped-backup-root');
+  await symlink(outsideDir, backupSymlinkEscape);
+
+  const seenImmichRequests = [];
+  const secMockFetch = async (url, options = {}) => {
+    seenImmichRequests.push({ url: String(url), headers: options.headers || {} });
+    if (String(url).endsWith('/api/server/ping')) {
+      return new Response(JSON.stringify({ res: 'pong' }), { status: 200 });
+    }
+    return new Response(JSON.stringify([]), { status: 200 });
+  };
+
+  const app = createCompanionApp({ dataDir, fetchImpl: secMockFetch });
+  const { port } = await app.start(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const invalidUrlSave = await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [sourceDir],
+        backupFolders: [backupDir],
+        immichUrl: 'javascript:alert(1)',
+      }),
+    });
+    assert.equal(invalidUrlSave.status, 400);
+
+    const invalidMappingsSave = await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [sourceDir],
+        backupFolders: [backupDir],
+        invalidPathMappingLines: ['/bad/mapping -> C:\\Bad'],
+      }),
+    });
+    assert.equal(invalidMappingsSave.status, 400);
+
+    const invalidArraySave = await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify([]),
+    });
+    assert.equal(invalidArraySave.status, 400);
+
+    const validSave = await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [sourceDir],
+        backupFolders: [backupDir],
+        immichUrl: 'http://immich-a.local:2283',
+        immichApiKey: 'origin-a-secret',
+      }),
+    });
+    assert.equal(validSave.status, 200);
+
+    seenImmichRequests.length = 0;
+    const diffOriginTest = await fetch(`${base}/api/immich/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ immichUrl: 'http://evil-host.local:9999' }),
+    });
+    assert.equal(diffOriginTest.status, 200);
+    assert.equal(
+      seenImmichRequests.some((r) => r.headers['x-api-key'] === 'origin-a-secret'),
+      false,
+    );
+
+    const originChangedSave = await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [sourceDir],
+        backupFolders: [backupDir],
+        immichUrl: 'http://immich-b.local:2283',
+        immichApiKey: '',
+      }),
+    });
+    const originChangedData = await originChangedSave.json();
+    assert.equal(originChangedData.config.hasImmichApiKey, false);
+    assert.ok(originChangedData.warnings.some((w) => w.includes('API key was cleared')));
+
+    await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [sourceDir],
+        backupFolders: [backupDir],
+        immichUrl: 'http://immich-b.local:2283',
+        immichApiKey: 'temp-key',
+      }),
+    });
+    const clearedKeySave = await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [sourceDir],
+        backupFolders: [backupDir],
+        immichUrl: 'http://immich-b.local:2283',
+        clearImmichApiKey: true,
+      }),
+    });
+    assert.equal((await clearedKeySave.json()).config.hasImmichApiKey, false);
+
+    const csrfRes = await fetch(`${base}/api/soft-delete`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://evil.example',
+      },
+      body: JSON.stringify({ paths: [formulaNamedFile] }),
+    });
+    assert.equal(csrfRes.status, 403);
+
+    const crossPortCsrf = await fetch(`${base}/api/soft-delete`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: `http://127.0.0.1:${port + 1}`,
+      },
+      body: JSON.stringify({ paths: [formulaNamedFile] }),
+    });
+    assert.equal(crossPortCsrf.status, 403);
+
+    const nullOriginCsrf = await fetch(`${base}/api/soft-delete`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'null',
+      },
+      body: JSON.stringify({ paths: [formulaNamedFile] }),
+    });
+    assert.equal(nullOriginCsrf.status, 403);
+
+    const secFetchCrossSite = await fetch(`${base}/api/soft-delete`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Sec-Fetch-Site': 'cross-site',
+      },
+      body: JSON.stringify({ paths: [formulaNamedFile] }),
+    });
+    assert.equal(secFetchCrossSite.status, 403);
+
+    const textPlainCsrf = await fetch(`${base}/api/soft-delete`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/plain',
+      },
+      body: JSON.stringify({ paths: [formulaNamedFile] }),
+    });
+    assert.equal(textPlainCsrf.status, 403);
+
+    const hostRebind = await rawHttpRequest({ port, reqPath: '/api/health', headers: { Host: 'evil.example' } });
+    assert.equal(hostRebind.status, 403);
+
+    const wrongPortHost = await rawHttpRequest({
+      port,
+      reqPath: '/api/health',
+      headers: { Host: `127.0.0.1:${port + 1}` },
+    });
+    assert.equal(wrongPortHost.status, 403);
+
+    const oversizedBody = 'x'.repeat(5 * 1024 * 1024 + 64);
+    const tooLargeRes = await rawHttpRequest({
+      port,
+      method: 'PUT',
+      reqPath: '/api/config',
+      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      body: oversizedBody,
+    });
+    assert.equal(tooLargeRes.status, 413);
+
+    const symlinkPreviewRes = await fetch(`${base}/api/preview?path=${encodeURIComponent(symlinkEscape)}`);
+    assert.equal(symlinkPreviewRes.status, 403);
+
+    const symlinkDeleteRes = await fetch(`${base}/api/soft-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: [symlinkEscape, path.join(dirSymlinkEscape, 'secret2.jpg')] }),
+    });
+    const symlinkDeleteData = await symlinkDeleteRes.json();
+    assert.equal(symlinkDeleteData.deleted.length, 0);
+    assert.equal(symlinkDeleteData.errors.length, 2);
+
+    const backupRootSymlinkRes = await fetch(`${base}/api/backup/copy-missing`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: [formulaNamedFile], backupRoot: backupSymlinkEscape }),
+    });
+    assert.equal(backupRootSymlinkRes.status, 403);
+
+    const subfolderTraversalRes = await fetch(`${base}/api/backup/copy-missing`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: [formulaNamedFile], targetSubfolder: '../../escape' }),
+    });
+    assert.equal(subfolderTraversalRes.status, 403);
+
+    const unpluggedBackup = path.join(tempRoot, 'UnpluggedUSB');
+    await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [sourceDir],
+        backupFolders: [unpluggedBackup],
+      }),
+    });
+    const unpluggedCopyRes = await fetch(`${base}/api/backup/copy-missing`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: [formulaNamedFile] }),
+    });
+    assert.equal(unpluggedCopyRes.status, 400);
+    assert.match((await unpluggedCopyRes.json()).error, /unavailable/);
+
+    await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [sourceDir],
+        backupFolders: [backupDir],
+      }),
+    });
+
+    const badJsonRes = await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{invalid-json',
+    });
+    assert.equal(badJsonRes.status, 400);
+
+    const badUriRes = await fetch(`${base}/api/quarantine/%E0%A4%A/restore`, { method: 'POST' });
+    assert.equal(badUriRes.status, 400);
+
+    const [scanA, scanB, softDeleteDuringScan] = await Promise.all([
+      fetch(`${base}/api/scan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'source' }),
+      }),
+      fetch(`${base}/api/scan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'source' }),
+      }),
+      fetch(`${base}/api/soft-delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths: [formulaNamedFile] }),
+      }),
+    ]);
+    const scanStatuses = [scanA.status, scanB.status].sort();
+    assert.deepEqual(scanStatuses, [202, 409]);
+    assert.ok(softDeleteDuringScan.status === 409 || softDeleteDuringScan.status === 200);
+
+    for (let i = 0; i < 60; i += 1) {
+      const st = await (await fetch(`${base}/api/scan/status`)).json();
+      if (!st.activeScan?.running) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+
+    const bulkPaths = [];
+    for (let i = 0; i < 40; i += 1) {
+      bulkPaths.push(path.join(sourceDir, `bulk_${i}.jpg`));
+    }
+    const [copyA, copyB, cancelCopyActive] = await Promise.all([
+      fetch(`${base}/api/backup/copy-missing`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths: bulkPaths, async: true }),
+      }),
+      fetch(`${base}/api/backup/copy-missing`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths: bulkPaths, async: true }),
+      }),
+      fetch(`${base}/api/backup/copy-cancel`, { method: 'POST' }),
+    ]);
+    assert.deepEqual([copyA.status, copyB.status].sort(), [202, 409]);
+    assert.equal(cancelCopyActive.status, 200);
+
+    for (let i = 0; i < 60; i += 1) {
+      const st = await (await fetch(`${base}/api/backup/copy-status`)).json();
+      if (!st.activeCopyJob?.running) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+
+    const csvText = await (await fetch(`${base}/api/backup/export?format=csv`)).text();
+    assert.ok(csvText.includes("'=SUM(A1).jpg"));
+
+    await fetch(`${base}/api/scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'source' }),
+    });
+  } finally {
+    await app.close();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('HTTP server enforces cleared-URL API key reset, configured backup root indexing, non-object JSON 400s, and scan/mutation exclusion', async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-reg-'));
+  const dataDir = path.join(tempRoot, 'data');
+  const sourceDir = path.join(tempRoot, 'Pictures');
+  const realBackupTarget = path.join(tempRoot, 'RealBackupDrive');
+  const symlinkBackupRoot = path.join(tempRoot, 'BackupLink');
+  const backupSubfolderRoot = path.join(realBackupTarget, 'NestedTarget');
+
+  await mkdir(sourceDir, { recursive: true });
+  await mkdir(backupSubfolderRoot, { recursive: true });
+  await symlink(realBackupTarget, symlinkBackupRoot);
+
+  const picOne = path.join(sourceDir, 'one.jpg');
+  const picTwo = path.join(sourceDir, 'two.jpg');
+  await writeFile(picOne, 'regression-pic-one');
+  await writeFile(picTwo, 'regression-pic-two');
+
+  const mutationBatch = [];
+  for (let i = 0; i < 40; i += 1) {
+    const filePath = path.join(sourceDir, `mut_${i}.jpg`);
+    await writeFile(filePath, `mutation-file-${i}`);
+    mutationBatch.push(filePath);
+  }
+
+  const app = createCompanionApp({ dataDir });
+  const { port } = await app.start(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const remoteSave = await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [sourceDir],
+        backupFolders: [symlinkBackupRoot],
+        immichUrl: 'https://immich.example.com',
+        immichApiKey: 'remote-origin-key',
+      }),
+    });
+    assert.equal(remoteSave.status, 200);
+    assert.equal((await remoteSave.json()).config.hasImmichApiKey, true);
+
+    const clearedUrlSave = await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [sourceDir],
+        backupFolders: [symlinkBackupRoot],
+        immichUrl: '',
+      }),
+    });
+    assert.equal(clearedUrlSave.status, 200);
+    const clearedUrlData = await clearedUrlSave.json();
+    assert.equal(clearedUrlData.config.hasImmichApiKey, false);
+    assert.ok(clearedUrlData.warnings.some((w) => w.includes('API key was cleared')));
+
+    await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [sourceDir],
+        backupFolders: [symlinkBackupRoot],
+        immichUrl: 'https://immich.example.com',
+        immichApiKey: 'remote-origin-key-2',
+      }),
+    });
+    const omittedUrlSave = await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [sourceDir],
+        backupFolders: [symlinkBackupRoot],
+      }),
+    });
+    assert.equal(omittedUrlSave.status, 200);
+    const omittedUrlData = await omittedUrlSave.json();
+    assert.equal(omittedUrlData.config.hasImmichApiKey, false);
+    assert.ok(omittedUrlData.warnings.some((w) => w.includes('API key was cleared')));
+
+    const nonObjectEndpoints = [
+      '/api/scan',
+      '/api/soft-delete',
+      '/api/backup/copy-missing',
+      '/api/quarantine/restore-batch',
+      '/api/immich/test',
+    ];
+    for (const endpoint of nonObjectEndpoints) {
+      for (const rawBody of ['null', '123', '[]']) {
+        const res = await fetch(`${base}${endpoint}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: rawBody,
+        });
+        assert.equal(res.status, 400, `${endpoint} with body ${rawBody} should return 400`);
+      }
+    }
+
+    const initialScan = await fetch(`${base}/api/scan?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'all' }),
+    });
+    assert.equal(initialScan.status, 200);
+
+    const symlinkCopyRes = await fetch(`${base}/api/backup/copy-missing`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        paths: [picOne],
+        backupRoot: symlinkBackupRoot,
+        targetSubfolder: 'Synced',
+      }),
+    });
+    assert.equal(symlinkCopyRes.status, 200);
+    assert.equal((await symlinkCopyRes.json()).copied.length, 1);
+
+    const subfolderCopyRes = await fetch(`${base}/api/backup/copy-missing`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        paths: [picTwo],
+        backupRoot: path.join(symlinkBackupRoot, 'NestedTarget'),
+        targetSubfolder: 'SubSynced',
+      }),
+    });
+    assert.equal(subfolderCopyRes.status, 200);
+    assert.equal((await subfolderCopyRes.json()).copied.length, 1);
+
+    const indexedBackupFiles = app.db.getFilesByScope('backup');
+    assert.equal(indexedBackupFiles.length, 2);
+    for (const row of indexedBackupFiles) {
+      assert.equal(row.rootPath, symlinkBackupRoot);
+    }
+
+    const rescanBackup = await fetch(`${base}/api/scan?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'backup' }),
+    });
+    assert.equal(rescanBackup.status, 200);
+    const rescanData = await rescanBackup.json();
+    assert.equal(rescanData.results[0].removedFiles, 0);
+    assert.equal(rescanData.results[0].reusedFiles, 2);
+
+    const softDeletePromise = fetch(`${base}/api/soft-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: mutationBatch, reason: 'concurrency-test' }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const scanDuringDelete = await fetch(`${base}/api/scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'source' }),
+    });
+    const softDeleteRes = await softDeletePromise;
+    assert.equal(softDeleteRes.status, 200);
+    assert.ok(scanDuringDelete.status === 409 || scanDuringDelete.status === 202);
+    if (scanDuringDelete.status === 409) {
+      assert.match((await scanDuringDelete.json()).error, /soft-delete or restore is in progress/);
+    }
+  } finally {
+    await app.close();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+

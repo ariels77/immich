@@ -1,0 +1,571 @@
+import { mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { normalizeComparePath } from './config.mjs';
+
+export class CompanionDatabase {
+  constructor(dbPath) {
+    this.dbPath = path.resolve(dbPath);
+    this.closed = false;
+    mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    this.db = new DatabaseSync(this.dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.initSchema();
+    this.prepareStatements();
+  }
+
+  initSchema() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS indexed_files (
+        scope TEXT NOT NULL,
+        path_key TEXT NOT NULL,
+        path TEXT NOT NULL,
+        root_key TEXT NOT NULL,
+        root_path TEXT NOT NULL,
+        relative_path TEXT NOT NULL,
+        file_name TEXT NOT NULL,
+        ext TEXT NOT NULL,
+        media_type TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        mtime_ms INTEGER NOT NULL,
+        birthtime_ms INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        last_seen_scan_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (scope, path_key)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_indexed_files_scope_sha256
+        ON indexed_files (scope, sha256);
+
+      CREATE INDEX IF NOT EXISTS idx_indexed_files_scope_root_key
+        ON indexed_files (scope, root_key);
+
+      CREATE TABLE IF NOT EXISTS soft_deletes (
+        id TEXT PRIMARY KEY,
+        batch_id TEXT NOT NULL,
+        original_path TEXT NOT NULL,
+        quarantine_path TEXT,
+        sha256 TEXT,
+        size INTEGER NOT NULL DEFAULT 0,
+        mode TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        deleted_at TEXT NOT NULL,
+        restored_at TEXT,
+        purged_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_soft_deletes_batch
+        ON soft_deletes (batch_id);
+
+      CREATE INDEX IF NOT EXISTS idx_soft_deletes_active
+        ON soft_deletes (restored_at, purged_at, mode);
+
+      CREATE TABLE IF NOT EXISTS scan_history (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        roots_json TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        total_files INTEGER NOT NULL DEFAULT 0,
+        hashed_files INTEGER NOT NULL DEFAULT 0,
+        reused_files INTEGER NOT NULL DEFAULT 0,
+        removed_files INTEGER NOT NULL DEFAULT 0,
+        error_count INTEGER NOT NULL DEFAULT 0,
+        errors_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id TEXT PRIMARY KEY,
+        timestamp TEXT NOT NULL,
+        action TEXT NOT NULL,
+        status TEXT NOT NULL,
+        source_path TEXT,
+        destination_path TEXT,
+        sha256 TEXT,
+        size INTEGER NOT NULL DEFAULT 0,
+        batch_id TEXT,
+        mode TEXT,
+        reason TEXT,
+        error_message TEXT,
+        metadata_json TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp
+        ON audit_logs (timestamp DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_action_ts
+        ON audit_logs (action, timestamp DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_batch
+        ON audit_logs (batch_id);
+    `);
+
+    const scanColumns = this.db.prepare('PRAGMA table_info(scan_history)').all();
+    if (!scanColumns.some((col) => col.name === 'errors_json')) {
+      this.db.exec("ALTER TABLE scan_history ADD COLUMN errors_json TEXT NOT NULL DEFAULT '[]'");
+    }
+  }
+
+  prepareStatements() {
+    this.stmts = {
+      getFileByPath: this.db.prepare(
+        `SELECT path, scope, root_path, relative_path, file_name, ext, media_type,
+                size, mtime_ms, birthtime_ms, sha256, last_seen_scan_id, updated_at
+         FROM indexed_files
+         WHERE scope = ? AND path_key = ?`,
+      ),
+      upsertFile: this.db.prepare(
+        `INSERT INTO indexed_files (
+          scope, path_key, path, root_key, root_path, relative_path, file_name, ext, media_type,
+          size, mtime_ms, birthtime_ms, sha256, last_seen_scan_id, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(scope, path_key) DO UPDATE SET
+          path = excluded.path,
+          root_key = excluded.root_key,
+          root_path = excluded.root_path,
+          relative_path = excluded.relative_path,
+          file_name = excluded.file_name,
+          ext = excluded.ext,
+          media_type = excluded.media_type,
+          size = excluded.size,
+          mtime_ms = excluded.mtime_ms,
+          birthtime_ms = excluded.birthtime_ms,
+          sha256 = excluded.sha256,
+          last_seen_scan_id = excluded.last_seen_scan_id,
+          updated_at = excluded.updated_at`,
+      ),
+      touchFileScan: this.db.prepare(
+        `UPDATE indexed_files
+         SET last_seen_scan_id = ?, path = ?, root_key = ?, root_path = ?, relative_path = ?
+         WHERE scope = ? AND path_key = ?`,
+      ),
+      deleteUnseenForRoot: this.db.prepare(
+        'DELETE FROM indexed_files WHERE scope = ? AND root_key = ? AND last_seen_scan_id != ?',
+      ),
+      deleteAllForScope: this.db.prepare('DELETE FROM indexed_files WHERE scope = ?'),
+      deleteFileByPath: this.db.prepare('DELETE FROM indexed_files WHERE scope = ? AND path_key = ?'),
+      getFilesByScope: this.db.prepare(
+        `SELECT path, scope, root_path AS rootPath, relative_path AS relativePath,
+                file_name AS fileName, ext, media_type AS mediaType,
+                size, mtime_ms AS mtimeMs, birthtime_ms AS birthtimeMs,
+                sha256, updated_at AS updatedAt
+         FROM indexed_files
+         WHERE scope = ?
+         ORDER BY path ASC`,
+      ),
+      hasHashInScope: this.db.prepare('SELECT 1 AS found FROM indexed_files WHERE scope = ? AND sha256 = ? LIMIT 1'),
+      getDuplicateGroupsByScope: this.db.prepare(
+        `SELECT path, scope, root_path AS rootPath, relative_path AS relativePath,
+                file_name AS fileName, ext, media_type AS mediaType,
+                size, mtime_ms AS mtimeMs, birthtime_ms AS birthtimeMs,
+                sha256, updated_at AS updatedAt
+         FROM indexed_files
+         WHERE scope = ?
+           AND sha256 IN (
+             SELECT sha256
+             FROM indexed_files
+             WHERE scope = ?
+             GROUP BY sha256
+             HAVING COUNT(*) > 1
+           )
+         ORDER BY size DESC, sha256 ASC, path ASC`,
+      ),
+      getExactDuplicateSummary: this.db.prepare(
+        `SELECT
+          COUNT(*) AS totalGroups,
+          COALESCE(SUM(extra_count), 0) AS totalExtraCopies,
+          COALESCE(SUM(reclaimable_bytes), 0) AS totalReclaimableBytes
+         FROM (
+           SELECT
+             COUNT(*) - 1 AS extra_count,
+             MAX(size) * (COUNT(*) - 1) AS reclaimable_bytes
+           FROM indexed_files
+           WHERE scope = ?
+           GROUP BY sha256
+           HAVING COUNT(*) > 1
+         )`,
+      ),
+      getScopeStats: this.db.prepare(
+        `SELECT
+          COUNT(*) AS totalFiles,
+          COALESCE(SUM(size), 0) AS totalBytes,
+          COALESCE(SUM(CASE WHEN media_type = 'image' THEN 1 ELSE 0 END), 0) AS imageCount,
+          COALESCE(SUM(CASE WHEN media_type = 'video' THEN 1 ELSE 0 END), 0) AS videoCount,
+          COUNT(DISTINCT sha256) AS uniqueHashes
+        FROM indexed_files
+        WHERE scope = ?`,
+      ),
+      getMissingBackupCount: this.db.prepare(
+        `SELECT COUNT(*) AS missingCount
+         FROM indexed_files s
+         WHERE s.scope = 'source'
+           AND NOT EXISTS (
+             SELECT 1 FROM indexed_files b
+             WHERE b.scope = 'backup' AND b.sha256 = s.sha256
+           )`,
+      ),
+      insertSoftDelete: this.db.prepare(
+        `INSERT INTO soft_deletes (
+          id, batch_id, original_path, quarantine_path, sha256, size, mode, reason, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ),
+      getSoftDeleteById: this.db.prepare(
+        `SELECT id, batch_id AS batchId, original_path AS originalPath,
+                quarantine_path AS quarantinePath, sha256, size, mode, reason,
+                deleted_at AS deletedAt, restored_at AS restoredAt, purged_at AS purgedAt
+         FROM soft_deletes
+         WHERE id = ?`,
+      ),
+      listSoftDeletesActive: this.db.prepare(
+        `SELECT id, batch_id AS batchId, original_path AS originalPath,
+                quarantine_path AS quarantinePath, sha256, size, mode, reason,
+                deleted_at AS deletedAt, restored_at AS restoredAt, purged_at AS purgedAt
+         FROM soft_deletes
+         WHERE restored_at IS NULL AND purged_at IS NULL
+         ORDER BY deleted_at DESC`,
+      ),
+      listSoftDeletesAll: this.db.prepare(
+        `SELECT id, batch_id AS batchId, original_path AS originalPath,
+                quarantine_path AS quarantinePath, sha256, size, mode, reason,
+                deleted_at AS deletedAt, restored_at AS restoredAt, purged_at AS purgedAt
+         FROM soft_deletes
+         ORDER BY deleted_at DESC`,
+      ),
+      getActiveQuarantineStats: this.db.prepare(
+        `SELECT
+          COALESCE(SUM(CASE WHEN mode = 'quarantine' THEN 1 ELSE 0 END), 0) AS activeCount,
+          COALESCE(SUM(CASE WHEN mode = 'quarantine' THEN size ELSE 0 END), 0) AS activeBytes,
+          COALESCE(SUM(CASE WHEN mode = 'recycle-bin' THEN 1 ELSE 0 END), 0) AS recycleBinCount
+         FROM soft_deletes
+         WHERE restored_at IS NULL AND purged_at IS NULL`,
+      ),
+      markSoftDeleteRestored: this.db.prepare('UPDATE soft_deletes SET restored_at = ? WHERE id = ?'),
+      markSoftDeletePurged: this.db.prepare('UPDATE soft_deletes SET purged_at = ? WHERE id = ?'),
+      insertScanRecord: this.db.prepare(
+        `INSERT INTO scan_history (
+          id, scope, roots_json, started_at, finished_at, total_files,
+          hashed_files, reused_files, removed_files, error_count, errors_json, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ),
+      updateScanRecord: this.db.prepare(
+        `UPDATE scan_history
+         SET finished_at = ?, total_files = ?, hashed_files = ?,
+             reused_files = ?, removed_files = ?, error_count = ?, errors_json = ?, status = ?
+         WHERE id = ?`,
+      ),
+      getLatestScans: this.db.prepare(
+        `SELECT id, scope, roots_json AS rootsJson, started_at AS startedAt,
+                finished_at AS finishedAt, total_files AS totalFiles,
+                hashed_files AS hashedFiles, reused_files AS reusedFiles,
+                removed_files AS removedFiles, error_count AS errorCount,
+                errors_json AS errorsJson, status
+         FROM scan_history
+         ORDER BY started_at DESC
+         LIMIT ?`,
+      ),
+      insertAuditLog: this.db.prepare(
+        `INSERT INTO audit_logs (
+          id, timestamp, action, status, source_path, destination_path,
+          sha256, size, batch_id, mode, reason, error_message, metadata_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ),
+      getAuditLogSummary: this.db.prepare(
+        `SELECT
+          COUNT(*) AS totalCount,
+          COALESCE(SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END), 0) AS successCount,
+          COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) AS errorCount,
+          COALESCE(SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END), 0) AS skippedCount,
+          COALESCE(SUM(CASE WHEN action = 'soft_delete' AND status = 'success' THEN 1 ELSE 0 END), 0) AS softDeleteCount,
+          COALESCE(SUM(CASE WHEN action = 'restore' AND status = 'success' THEN 1 ELSE 0 END), 0) AS restoreCount,
+          COALESCE(SUM(CASE WHEN action = 'purge' AND status = 'success' THEN 1 ELSE 0 END), 0) AS purgeCount,
+          COALESCE(SUM(CASE WHEN action = 'backup_copy' AND status = 'success' THEN 1 ELSE 0 END), 0) AS backupCopyCount
+         FROM audit_logs`,
+      ),
+    };
+  }
+
+  close() {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    this.db.close();
+  }
+
+  runInTransaction(fn) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw error;
+    }
+  }
+
+  getFileByPath(scope, filePath) {
+    return this.stmts.getFileByPath.get(scope, normalizeComparePath(filePath));
+  }
+
+  upsertFile(record) {
+    this.stmts.upsertFile.run(
+      record.scope,
+      normalizeComparePath(record.path),
+      record.path,
+      normalizeComparePath(record.rootPath),
+      record.rootPath,
+      record.relativePath,
+      record.fileName,
+      record.ext,
+      record.mediaType,
+      record.size,
+      record.mtimeMs,
+      record.birthtimeMs,
+      record.sha256,
+      record.scanId,
+      record.updatedAt,
+    );
+  }
+
+  touchFileScan(scope, filePath, scanId, rootPath, relativePath) {
+    this.stmts.touchFileScan.run(
+      scanId,
+      filePath,
+      normalizeComparePath(rootPath),
+      rootPath,
+      relativePath,
+      scope,
+      normalizeComparePath(filePath),
+    );
+  }
+
+  deleteUnseenForRoot(scope, rootPath, scanId) {
+    const result = this.stmts.deleteUnseenForRoot.run(scope, normalizeComparePath(rootPath), scanId);
+    return Number(result.changes ?? 0);
+  }
+
+  deleteScopeFilesNotInRoots(scope, activeRoots) {
+    if (activeRoots.length === 0) {
+      const result = this.stmts.deleteAllForScope.run(scope);
+      return Number(result.changes ?? 0);
+    }
+    const normalizedKeys = activeRoots.map((root) => normalizeComparePath(root));
+    const placeholders = normalizedKeys.map(() => '?').join(', ');
+    const result = this.db
+      .prepare(`DELETE FROM indexed_files WHERE scope = ? AND root_key NOT IN (${placeholders})`)
+      .run(scope, ...normalizedKeys);
+    return Number(result.changes ?? 0);
+  }
+
+  deleteFileByPath(scope, filePath) {
+    const result = this.stmts.deleteFileByPath.run(scope, normalizeComparePath(filePath));
+    return Number(result.changes ?? 0);
+  }
+
+  hasHashInScope(scope, sha256) {
+    return Boolean(this.stmts.hasHashInScope.get(scope, sha256));
+  }
+
+  getFilesByScope(scope) {
+    return this.stmts.getFilesByScope.all(scope);
+  }
+
+  getDuplicateGroupsByScope(scope) {
+    const rows = this.stmts.getDuplicateGroupsByScope.all(scope, scope);
+    const groups = new Map();
+    for (const row of rows) {
+      if (!groups.has(row.sha256)) {
+        groups.set(row.sha256, []);
+      }
+      groups.get(row.sha256).push(row);
+    }
+    return groups;
+  }
+
+  getExactDuplicateSummary(scope = 'source') {
+    const row = this.stmts.getExactDuplicateSummary.get(scope);
+    return {
+      totalGroups: Number(row?.totalGroups ?? 0),
+      totalExtraCopies: Number(row?.totalExtraCopies ?? 0),
+      totalReclaimableBytes: Number(row?.totalReclaimableBytes ?? 0),
+    };
+  }
+
+  getMissingBackupCount() {
+    const row = this.stmts.getMissingBackupCount.get();
+    return Number(row?.missingCount ?? 0);
+  }
+
+  getScopeStats(scope) {
+    const row = this.stmts.getScopeStats.get(scope);
+    return {
+      totalFiles: Number(row.totalFiles ?? 0),
+      totalBytes: Number(row.totalBytes ?? 0),
+      imageCount: Number(row.imageCount ?? 0),
+      videoCount: Number(row.videoCount ?? 0),
+      uniqueHashes: Number(row.uniqueHashes ?? 0),
+    };
+  }
+
+  insertSoftDelete(entry) {
+    this.stmts.insertSoftDelete.run(
+      entry.id,
+      entry.batchId,
+      entry.originalPath,
+      entry.quarantinePath ?? null,
+      entry.sha256 ?? null,
+      entry.size ?? 0,
+      entry.mode,
+      entry.reason,
+      entry.deletedAt,
+    );
+  }
+
+  getSoftDeleteById(id) {
+    return this.stmts.getSoftDeleteById.get(id);
+  }
+
+  listSoftDeletes({ includeHistory = false } = {}) {
+    return includeHistory ? this.stmts.listSoftDeletesAll.all() : this.stmts.listSoftDeletesActive.all();
+  }
+
+  getActiveQuarantineStats() {
+    const row = this.stmts.getActiveQuarantineStats.get();
+    return {
+      activeCount: Number(row?.activeCount ?? 0),
+      activeBytes: Number(row?.activeBytes ?? 0),
+      recycleBinCount: Number(row?.recycleBinCount ?? 0),
+    };
+  }
+
+  markSoftDeleteRestored(id, timestamp) {
+    this.stmts.markSoftDeleteRestored.run(timestamp, id);
+  }
+
+  markSoftDeletePurged(id, timestamp) {
+    this.stmts.markSoftDeletePurged.run(timestamp, id);
+  }
+
+  insertScanRecord(record) {
+    this.stmts.insertScanRecord.run(
+      record.id,
+      record.scope,
+      JSON.stringify(record.roots),
+      record.startedAt,
+      record.finishedAt ?? null,
+      record.totalFiles ?? 0,
+      record.hashedFiles ?? 0,
+      record.reusedFiles ?? 0,
+      record.removedFiles ?? 0,
+      record.errorCount ?? 0,
+      JSON.stringify(record.errors ?? []),
+      record.status,
+    );
+  }
+
+  updateScanRecord(record) {
+    this.stmts.updateScanRecord.run(
+      record.finishedAt ?? null,
+      record.totalFiles ?? 0,
+      record.hashedFiles ?? 0,
+      record.reusedFiles ?? 0,
+      record.removedFiles ?? 0,
+      record.errorCount ?? 0,
+      JSON.stringify(record.errors ?? []),
+      record.status,
+      record.id,
+    );
+  }
+
+  getLatestScans(limit = 10) {
+    return this.stmts.getLatestScans.all(limit).map((row) => ({
+      ...row,
+      roots: JSON.parse(row.rootsJson),
+      errors: JSON.parse(row.errorsJson || '[]'),
+    }));
+  }
+
+  insertAuditLog(entry) {
+    this.stmts.insertAuditLog.run(
+      entry.id,
+      entry.timestamp,
+      entry.action,
+      entry.status,
+      entry.sourcePath ?? null,
+      entry.destinationPath ?? null,
+      entry.sha256 ?? null,
+      entry.size ?? 0,
+      entry.batchId ?? null,
+      entry.mode ?? null,
+      entry.reason ?? null,
+      entry.errorMessage ?? null,
+      entry.metadata ? JSON.stringify(entry.metadata) : null,
+    );
+  }
+
+  listAuditLogs({ action = '', status = '', search = '', limit = 100, offset = 0 } = {}) {
+    const conditions = [];
+    const params = [];
+
+    if (action && action !== 'all') {
+      conditions.push('action = ?');
+      params.push(action);
+    }
+    if (status && status !== 'all') {
+      conditions.push('status = ?');
+      params.push(status);
+    }
+    if (search && search.trim()) {
+      const escaped = search.trim().toLowerCase().replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_');
+      const pattern = `%${escaped}%`;
+      conditions.push(
+        "(LOWER(COALESCE(source_path, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(destination_path, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(reason, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(sha256, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(batch_id, '')) LIKE ? ESCAPE '\\')",
+      );
+      params.push(pattern, pattern, pattern, pattern, pattern);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const countRow = this.db.prepare(`SELECT COUNT(*) AS total FROM audit_logs ${whereClause}`).get(...params);
+    const rows = this.db
+      .prepare(
+        `SELECT id, timestamp, action, status, source_path AS sourcePath,
+                destination_path AS destinationPath, sha256, size,
+                batch_id AS batchId, mode, reason, error_message AS errorMessage,
+                metadata_json AS metadataJson
+         FROM audit_logs
+         ${whereClause}
+         ORDER BY timestamp DESC, rowid DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...params, limit, offset);
+
+    return {
+      totalCount: Number(countRow?.total ?? 0),
+      entries: rows.map(({ metadataJson, ...row }) => ({
+        ...row,
+        size: Number(row.size ?? 0),
+        metadata: metadataJson ? JSON.parse(metadataJson) : null,
+      })),
+    };
+  }
+
+  getAuditLogSummary() {
+    const row = this.stmts.getAuditLogSummary.get();
+    return {
+      totalCount: Number(row?.totalCount ?? 0),
+      successCount: Number(row?.successCount ?? 0),
+      errorCount: Number(row?.errorCount ?? 0),
+      skippedCount: Number(row?.skippedCount ?? 0),
+      softDeleteCount: Number(row?.softDeleteCount ?? 0),
+      restoreCount: Number(row?.restoreCount ?? 0),
+      purgeCount: Number(row?.purgeCount ?? 0),
+      backupCopyCount: Number(row?.backupCopyCount ?? 0),
+    };
+  }
+}

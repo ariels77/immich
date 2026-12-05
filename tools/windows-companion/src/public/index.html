@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Immich Windows Companion</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">IC</div>
+          <div>
+            <div class="brand-title">Immich Companion</div>
+            <div class="brand-sub">Windows Media Manager</div>
+          </div>
+        </div>
+
+        <nav class="nav-list" aria-label="Main navigation">
+          <button type="button" class="nav-item active" data-tab="overview" aria-current="page">
+            <span>Overview</span>
+          </button>
+          <button type="button" class="nav-item" data-tab="exact-duplicates">
+            <span>Exact Duplicates</span>
+            <span class="badge" id="nav-badge-exact">0</span>
+          </button>
+          <button type="button" class="nav-item" data-tab="visual-duplicates">
+            <span>Visual Duplicates</span>
+            <span class="badge badge-muted" id="nav-badge-visual">ML</span>
+          </button>
+          <button type="button" class="nav-item" data-tab="backup">
+            <span>Backup Validation</span>
+            <span class="badge" id="nav-badge-backup">-</span>
+          </button>
+          <button type="button" class="nav-item" data-tab="quarantine">
+            <span>Soft-Deleted</span>
+            <span class="badge" id="nav-badge-quarantine">0</span>
+          </button>
+          <button type="button" class="nav-item" data-tab="audit">
+            <span>Audit Log</span>
+            <span class="badge" id="nav-badge-audit">0</span>
+          </button>
+          <button type="button" class="nav-item" data-tab="settings">
+            <span>Settings</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="immich-pill" id="sidebar-immich-status">
+            <span class="dot dot-gray" id="sidebar-immich-dot"></span>
+            <span id="sidebar-immich-label">Checking Immich...</span>
+          </div>
+          <a class="open-immich-link" id="open-immich-link" href="http://localhost:2283" target="_blank" rel="noreferrer">
+            Open Immich UI ↗
+          </a>
+        </div>
+      </aside>
+
+      <main class="main-content">
+        <div id="scan-banner" class="scan-banner hidden" role="status" aria-live="polite">
+          <div class="scan-banner-info">
+            <strong id="scan-banner-title">Scanning folders...</strong>
+            <span id="scan-banner-detail" class="mono"></span>
+          </div>
+          <button type="button" class="btn btn-danger btn-sm" id="btn-cancel-scan">Cancel Scan</button>
+        </div>
+
+        <div id="copy-banner" class="scan-banner hidden" role="status" aria-live="polite">
+          <div class="scan-banner-info">
+            <strong id="copy-banner-title">Copying files to backup...</strong>
+            <span id="copy-banner-detail" class="mono"></span>
+          </div>
+          <button type="button" class="btn btn-danger btn-sm" id="btn-cancel-copy">Cancel Copy</button>
+        </div>
+
+        <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
+
+        <section id="tab-overview" class="tab-panel active">
+          <header class="page-header">
+            <div>
+              <h1>Overview</h1>
+              <p class="muted">Native Windows content-hash indexing, safe soft-delete deduplication, external backup verification, and persistent image audit logging alongside stock Immich.</p>
+            </div>
+            <div class="header-actions">
+              <button type="button" class="btn btn-secondary" id="btn-scan-source">Scan PC Folders</button>
+              <button type="button" class="btn btn-secondary" id="btn-scan-backup">Scan Backup Drive</button>
+              <button type="button" class="btn btn-primary" id="btn-scan-all">Scan All</button>
+            </div>
+          </header>
+
+          <div id="overview-onboarding" class="hidden"></div>
+          <div class="kpi-grid" id="overview-kpis"></div>
+
+          <div class="two-col">
+            <div class="card">
+              <div class="card-header">
+                <h2>Configured Folders</h2>
+                <button type="button" class="btn btn-ghost btn-sm" data-goto="settings">Edit Folders</button>
+              </div>
+              <div id="overview-folders"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2>Immich Server Integration</h2>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-immich-rescan">Trigger Library Scan</button>
+              </div>
+              <div id="overview-immich"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Recent Scan History</h2>
+            </div>
+            <div id="overview-scans"></div>
+          </div>
+        </section>
+
+        <section id="tab-exact-duplicates" class="tab-panel">
+          <header class="page-header">
+            <div>
+              <h1>Exact Byte Duplicates</h1>
+              <p class="muted">100% identical files (matching SHA-256) across your PC folders. Preferred folders are automatically selected to keep.</p>
+            </div>
+            <div class="header-actions">
+              <button type="button" class="btn btn-secondary" id="btn-refresh-exact">Refresh</button>
+              <button type="button" class="btn btn-danger" id="btn-soft-delete-all-suggested">Soft-Delete Unchecked Extras</button>
+            </div>
+          </header>
+
+          <div class="toolbar card">
+            <input type="text" id="exact-search" class="input" aria-label="Filter exact duplicates" placeholder="Filter by filename, folder path, or SHA-256..." />
+            <select id="exact-media-type" class="input input-sm" aria-label="Filter media type">
+              <option value="all">All Media</option>
+              <option value="image">Images Only</option>
+              <option value="video">Videos Only</option>
+            </select>
+            <label class="checkbox-label">
+              <input type="checkbox" id="exact-only-preferred" />
+              <span>Has copy in preferred folder</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="exact-only-cross" />
+              <span>Spans multiple folders</span>
+            </label>
+          </div>
+
+          <div id="exact-summary-bar" class="summary-strip"></div>
+          <div id="exact-groups-list" class="groups-stack"></div>
+          <div id="exact-pagination" class="pagination-bar hidden">
+            <button type="button" class="btn btn-secondary" id="btn-exact-load-more">Load More Groups</button>
+          </div>
+        </section>
+
+        <section id="tab-visual-duplicates" class="tab-panel">
+          <header class="page-header">
+            <div>
+              <h1>Visual Duplicates (Immich ML)</h1>
+              <p class="muted">Near-duplicates and visually similar shots detected by Immich CLIP embeddings, mapped to your Windows files for safe soft-delete.</p>
+            </div>
+            <div class="header-actions">
+              <button type="button" class="btn btn-secondary" id="btn-refresh-visual">Reload from Immich</button>
+            </div>
+          </header>
+
+          <div id="visual-groups-list" class="groups-stack"></div>
+        </section>
+
+        <section id="tab-backup" class="tab-panel">
+          <header class="page-header">
+            <div>
+              <h1>External Backup Validation</h1>
+              <p class="muted">Verifies by SHA-256 content hash that every photo and video on your PC exists recursively on your external backup drive (extra backup-only files are expected).</p>
+            </div>
+            <div class="header-actions">
+              <button type="button" class="btn btn-secondary" id="btn-backup-rescan">Scan &amp; Validate</button>
+              <a class="btn btn-secondary" href="/api/backup/export?format=csv">Export Missing CSV</a>
+              <a class="btn btn-secondary" href="/api/backup/export?format=json">Export Full JSON</a>
+            </div>
+          </header>
+
+          <div id="backup-status-banner"></div>
+          <div class="kpi-grid" id="backup-kpis"></div>
+
+          <div class="subtabs" role="tablist" aria-label="Backup validation views">
+            <button type="button" class="subtab active" role="tab" aria-selected="true" data-backup-view="missing">Missing from Backup</button>
+            <button type="button" class="subtab" role="tab" aria-selected="false" data-backup-view="relocated">Backed Up (Different Path)</button>
+            <button type="button" class="subtab" role="tab" aria-selected="false" data-backup-view="backup-only">Backup-Only Extras</button>
+          </div>
+
+          <div id="backup-view-missing" class="backup-view active">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>Files on PC Missing from External Backup</h2>
+                  <p class="muted">Select files below to safely copy them to your external backup drive with SHA-256 verification.</p>
+                </div>
+                <div class="inline-controls">
+                  <select id="backup-target-root" class="input input-sm hidden" aria-label="Destination backup drive"></select>
+                  <input type="text" id="backup-target-subfolder" class="input input-sm" aria-label="Backup target subfolder" value="SyncedFromPC" placeholder="Subfolder on backup drive" />
+                  <button type="button" class="btn btn-primary" id="btn-copy-missing">Copy Selected to Backup</button>
+                </div>
+              </div>
+              <div id="backup-missing-notice" class="summary-strip hidden"></div>
+              <div id="backup-missing-list"></div>
+              <div id="backup-missing-pagination" class="pagination-bar hidden">
+                <button type="button" class="btn btn-secondary" id="btn-backup-load-more">Load More Missing Files</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="backup-view-relocated" class="backup-view">
+            <div class="card">
+              <div class="card-header">
+                <h2>Backed Up Under a Different Folder or Filename</h2>
+              </div>
+              <div id="backup-relocated-notice" class="summary-strip hidden"></div>
+              <div id="backup-relocated-list"></div>
+              <div id="backup-relocated-pagination" class="pagination-bar hidden">
+                <button type="button" class="btn btn-secondary" id="btn-backup-relocated-load-more">Load More Relocated Matches</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="backup-view-backup-only" class="backup-view">
+            <div class="card">
+              <div class="card-header">
+                <h2>Extra Files on Backup Drive (Not Currently on PC)</h2>
+              </div>
+              <div id="backup-only-summary"></div>
+            </div>
+          </div>
+        </section>
+
+        <section id="tab-quarantine" class="tab-panel">
+          <header class="page-header">
+            <div>
+              <h1>Soft-Deleted Quarantine</h1>
+              <p class="muted">Moved out of your PC folders with original directory paths preserved. Restore any file or entire batch in one click, or permanently purge when ready.</p>
+              <p class="muted mono mt-sm" id="quarantine-dir-label"></p>
+            </div>
+            <div class="header-actions">
+              <input type="text" id="quarantine-search" class="input input-sm" aria-label="Filter quarantined files" placeholder="Filter by path or reason..." />
+              <label class="checkbox-label">
+                <input type="checkbox" id="quarantine-show-history" />
+                <span>Show restored/purged/Recycle Bin history</span>
+              </label>
+              <button type="button" class="btn btn-secondary" id="btn-refresh-quarantine">Refresh</button>
+              <button type="button" class="btn btn-danger" id="btn-purge-all">Permanently Purge Active</button>
+            </div>
+          </header>
+
+          <div id="quarantine-list"></div>
+        </section>
+
+        <section id="tab-audit" class="tab-panel">
+          <header class="page-header">
+            <div>
+              <h1>Image Change Audit Log</h1>
+              <p class="muted">Durable record of every soft-delete, restore, permanent purge, and backup copy performed on your media files.</p>
+              <p class="muted mono mt-sm" id="audit-log-path-label"></p>
+            </div>
+            <div class="header-actions">
+              <button type="button" class="btn btn-secondary" id="btn-refresh-audit">Refresh</button>
+              <a class="btn btn-secondary" id="btn-export-audit-csv" href="/api/audit-logs/export?format=csv">Export CSV</a>
+              <a class="btn btn-secondary" id="btn-export-audit-json" href="/api/audit-logs/export?format=json">Export JSON</a>
+              <a class="btn btn-secondary" id="btn-export-audit-jsonl" href="/api/audit-logs/export?format=jsonl">Export JSONL</a>
+            </div>
+          </header>
+
+          <div class="kpi-grid" id="audit-kpis"></div>
+
+          <div class="toolbar card">
+            <input type="text" id="audit-search" class="input" aria-label="Filter audit logs" placeholder="Filter by source/destination path, batch ID, reason, or SHA-256..." />
+            <select id="audit-action-filter" class="input input-sm" aria-label="Filter audit action">
+              <option value="all">All Actions</option>
+              <option value="soft_delete">Soft Delete</option>
+              <option value="restore">Restore</option>
+              <option value="purge">Purge</option>
+              <option value="backup_copy">Backup Copy</option>
+            </select>
+            <select id="audit-status-filter" class="input input-sm" aria-label="Filter audit status">
+              <option value="all">All Statuses</option>
+              <option value="success">Success</option>
+              <option value="error">Error</option>
+              <option value="skipped">Skipped</option>
+            </select>
+          </div>
+
+          <div id="audit-summary-bar" class="summary-strip"></div>
+          <div id="audit-list"></div>
+          <div id="audit-pagination" class="pagination-bar hidden">
+            <button type="button" class="btn btn-secondary" id="btn-audit-load-more">Load More Entries</button>
+          </div>
+        </section>
+
+        <section id="tab-settings" class="tab-panel">
+          <header class="page-header">
+            <div>
+              <h1>Settings</h1>
+              <p class="muted">Configure your Windows PC folders, preferred keep folders, external backup drive, soft-delete behavior, and Immich connection.</p>
+              <p class="muted mono mt-sm" id="settings-data-dir"></p>
+            </div>
+            <div class="header-actions">
+              <button type="button" class="btn btn-primary" id="btn-save-settings">Save Settings</button>
+            </div>
+          </header>
+
+          <div id="settings-feedback" class="hidden"></div>
+
+          <form id="settings-form" class="settings-grid">
+            <div class="card">
+              <h2>PC Media Folders (Scanned Recursively)</h2>
+              <label class="field-label" for="cfg-source-folders">PC Source Folders (one per line)</label>
+              <p class="muted">For example <code>C:\Users\You\Pictures</code> and any other folders with scattered photos.</p>
+              <textarea id="cfg-source-folders" class="textarea mt-sm" rows="5" placeholder="C:\Users\You\Pictures&#10;C:\Users\You\Desktop\OldPhotos&#10;D:\CameraImports"></textarea>
+
+              <label class="field-label mt-lg" for="cfg-preferred-folders">Preferred Folders to Keep (Highest Priority First)</label>
+              <p class="muted">When exact duplicates exist, copies inside these folders are automatically kept first.</p>
+              <textarea id="cfg-preferred-folders" class="textarea mt-sm" rows="3" placeholder="C:\Users\You\Pictures"></textarea>
+
+              <label class="field-label mt-lg" for="cfg-backup-folders">External Backup Drive Folders</label>
+              <p class="muted">One backup root per line, e.g. <code>E:\PhotoBackup</code>. Safe if unplugged — cached index is preserved.</p>
+              <textarea id="cfg-backup-folders" class="textarea mt-sm" rows="3" placeholder="E:\PhotoBackup"></textarea>
+            </div>
+
+            <div class="card">
+              <h2>Soft-Delete &amp; Quarantine</h2>
+              <label class="field-label" for="cfg-soft-delete-mode">Soft-Delete Mode</label>
+              <select id="cfg-soft-delete-mode" class="input">
+                <option value="quarantine">Quarantine Folder (Recommended — 1-click Restore inside this UI)</option>
+                <option value="recycle-bin" id="opt-recycle-bin">Windows Recycle Bin (Windows only)</option>
+              </select>
+
+              <label class="field-label mt-md" for="cfg-quarantine-dir">Quarantine Directory</label>
+              <input type="text" id="cfg-quarantine-dir" class="input" placeholder="C:\Users\You\AppData\Local\immich-windows-companion\quarantine" />
+
+              <label class="field-label mt-md" for="cfg-exclude-dirs">Extra Folder Names to Ignore (one per line)</label>
+              <textarea id="cfg-exclude-dirs" class="textarea" rows="3" placeholder="thumbnails&#10;cache"></textarea>
+            </div>
+
+            <div class="card span-2">
+              <div class="card-header">
+                <div>
+                  <h2>Stock Immich Integration (Optional)</h2>
+                  <p class="muted">Connect to your local Docker Immich instance to trigger library scans after soft-delete and browse ML visual duplicates.</p>
+                </div>
+                <div class="inline-controls">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-test-immich">Test Connection</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-autofill-mappings">Auto-fill from Libraries</button>
+                </div>
+              </div>
+
+              <div id="immich-test-result" class="hidden"></div>
+
+              <div class="two-col">
+                <div>
+                  <label class="field-label" for="cfg-immich-url">Immich Server URL</label>
+                  <input type="text" id="cfg-immich-url" class="input" placeholder="http://localhost:2283" />
+                </div>
+                <div>
+                  <label class="field-label" for="cfg-immich-key">Immich API Key</label>
+                  <input type="password" id="cfg-immich-key" class="input" placeholder="Paste API key from Immich Account Settings" autocomplete="off" />
+                  <div class="api-key-status mt-sm">
+                    <span id="cfg-immich-key-status" class="muted"></span>
+                    <label class="checkbox-label hidden" id="cfg-clear-key-wrap">
+                      <input type="checkbox" id="cfg-clear-immich-key" />
+                      <span>Clear saved key</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <label class="checkbox-label mt-md">
+                <input type="checkbox" id="cfg-auto-scan-immich" />
+                <span>Automatically trigger Immich external library rescan after soft-deleting or restoring files</span>
+              </label>
+
+              <label class="field-label mt-lg" for="cfg-path-mappings">Container-to-Windows Path Mappings</label>
+              <p class="muted">Required only to soft-delete ML Visual Duplicates directly on Windows. Format: <code>/mnt/media/my-pictures => C:\Users\You\Pictures</code> (one per line).</p>
+              <textarea id="cfg-path-mappings" class="textarea mt-sm" rows="4" placeholder="/mnt/media/my-pictures => C:\Users\You\Pictures&#10;/mnt/media/other => D:\OldPhotos"></textarea>
+
+              <div class="form-footer mt-lg">
+                <button type="submit" class="btn btn-primary" id="btn-save-settings-bottom">Save Settings</button>
+              </div>
+            </div>
+          </form>
+        </section>
+      </main>
+    </div>
+
+    <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-labelledby="lightbox-title">
+      <div class="lightbox-backdrop"></div>
+      <div class="lightbox-dialog">
+        <div class="lightbox-header">
+          <span id="lightbox-title" class="mono"></span>
+          <button type="button" class="btn btn-ghost btn-sm" id="lightbox-close">Close ✕</button>
+        </div>
+        <div id="lightbox-body" class="lightbox-body"></div>
+      </div>
+    </div>
+
+    <div id="confirm-modal" class="lightbox hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+      <div class="lightbox-backdrop" id="confirm-modal-backdrop"></div>
+      <div class="confirm-dialog">
+        <div class="lightbox-header">
+          <strong id="confirm-modal-title">Confirm Action</strong>
+          <button type="button" class="btn btn-ghost btn-sm" id="confirm-modal-close" aria-label="Close confirmation">✕</button>
+        </div>
+        <div class="confirm-body">
+          <p id="confirm-modal-message"></p>
+          <p id="confirm-modal-detail" class="muted mono hidden"></p>
+        </div>
+        <div class="confirm-footer">
+          <button type="button" class="btn btn-secondary" id="confirm-modal-cancel">Cancel</button>
+          <button type="button" class="btn btn-danger" id="confirm-modal-ok">Confirm</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
