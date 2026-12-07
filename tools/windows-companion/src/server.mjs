@@ -4,13 +4,22 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AuditLogger } from './audit.mjs';
-import { copyMissingToBackup, validateBackup } from './backup.mjs';
+import {
+  buildBackupMirrorReport,
+  copyMissingToBackup,
+  getActionableMirrorCount,
+  getMirrorIntentIdsByBucket,
+  mirrorDeleteOnBackup,
+  planBackupMirrorExecution,
+  validateBackup,
+} from './backup.mjs';
 import {
   ConfigStore,
   createDefaultConfig,
   getDefaultDataDir,
   getDefaultPicturesDir,
   isPathInside,
+  normalizeComparePath,
   redactConfig,
   validateConfigInput,
 } from './config.mjs';
@@ -20,9 +29,15 @@ import {
   buildExactDuplicateReport,
   planBulkDuplicateSoftDelete,
 } from './duplicates.mjs';
-import { assertDestinationInsideRoot, browseDirectory, resolveRealRoots } from './fs-utils.mjs';
+import { assertDestinationInsideRoot, browseDirectory, pathExists, resolveRealRoots } from './fs-utils.mjs';
 import { ImmichClient } from './immich-client.mjs';
-import { classifyMediaType, getExtension, getMimeType, isBrowserPreviewable } from './media.mjs';
+import {
+  BACKUP_QUARANTINE_DIR_NAME,
+  classifyMediaType,
+  getExtension,
+  getMimeType,
+  isBrowserPreviewable,
+} from './media.mjs';
 import { checkRootAvailability, hashFileSha256, scanScope } from './scanner.mjs';
 import { purgeSoftDeleteEntry, restoreSoftDeleteEntry, softDeleteFiles } from './soft-delete.mjs';
 
@@ -177,7 +192,11 @@ async function readJsonBody(req, maxBytes = 5 * 1024 * 1024) {
 async function isRealPreviewPathAllowed(filePath, config) {
   const allowedRoots = [...config.sourceFolders, ...config.backupFolders, config.quarantineDir].filter(Boolean);
   const resolved = path.resolve(filePath);
-  if (!allowedRoots.some((root) => isPathInside(resolved, root))) {
+  const realRoots = await resolveRealRoots(allowedRoots);
+  const lexicallyInside =
+    allowedRoots.some((root) => isPathInside(resolved, root)) ||
+    realRoots.some((root) => root && isPathInside(resolved, root));
+  if (!lexicallyInside) {
     return { allowed: false, realPath: null };
   }
 
@@ -188,8 +207,7 @@ async function isRealPreviewPathAllowed(filePath, config) {
     return { allowed: true, realPath: null };
   }
 
-  const realRoots = await resolveRealRoots(allowedRoots);
-  const allowed = realRoots.some((root) => isPathInside(realTarget, root));
+  const allowed = realRoots.some((root) => root && isPathInside(realTarget, root));
   return { allowed, realPath: allowed ? realTarget : null };
 }
 
@@ -380,7 +398,17 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
   let activeDeletePromise = null;
 
   let activeSourceMutations = 0;
+  let activeBackupMutations = 0;
+  const activeMutationPromises = new Set();
   let isClosing = false;
+
+  function trackMutation(fn) {
+    const promise = Promise.resolve().then(fn);
+    activeMutationPromises.add(promise);
+    const cleanup = () => activeMutationPromises.delete(promise);
+    promise.then(cleanup, cleanup);
+    return promise;
+  }
 
   function getEligibleScanScopes(config) {
     const scopes = [];
@@ -591,6 +619,7 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
     activeDeleteJob = {
       running: true,
       cancelling: false,
+      scope: 'source',
       startedAt,
       lastUpdatedAt: startedAt,
       summaryLabel,
@@ -635,6 +664,7 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
         const fullResult = {
           batchId: result.batchId,
           mode: result.mode,
+          scope: 'source',
           deletedCount: result.deleted.length,
           errorCount: result.errors.length,
           errors: result.errors.slice(0, 20),
@@ -675,6 +705,94 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
     return jobPromise;
   }
 
+  function startBackupMirrorDeleteJob({ items, config, summaryLabel, totalBytes }) {
+    const controller = new AbortController();
+    activeDeleteController = controller;
+    activeBackupMutations += 1;
+    const startedAt = new Date().toISOString();
+    activeDeleteJob = {
+      running: true,
+      cancelling: false,
+      scope: 'backup',
+      startedAt,
+      lastUpdatedAt: startedAt,
+      summaryLabel,
+      mode: 'quarantine',
+      totalFiles: items.length,
+      totalBytes,
+      progress: {
+        batchId: null,
+        processedFiles: 0,
+        totalFiles: items.length,
+        deletedFiles: 0,
+        errorCount: 0,
+        completedBytes: 0,
+        currentFile: '',
+      },
+      result: null,
+      error: null,
+    };
+
+    const jobPromise = (async () => {
+      try {
+        const result = await mirrorDeleteOnBackup({
+          db,
+          items,
+          backupFolders: config.backupFolders,
+          signal: controller.signal,
+          auditLogger,
+          onProgress: (progress) => {
+            if (activeDeleteJob) {
+              activeDeleteJob.progress = progress;
+              activeDeleteJob.lastUpdatedAt = new Date().toISOString();
+            }
+          },
+        });
+        const fullResult = {
+          batchId: result.batchId,
+          mode: 'quarantine',
+          scope: 'backup',
+          deletedCount: result.deleted.length,
+          errorCount: result.errors.length,
+          errors: result.errors.slice(0, 20),
+          cancelled: Boolean(result.cancelled),
+          immichScanTriggered: false,
+          immichScanError: null,
+        };
+        activeDeleteJob = {
+          ...activeDeleteJob,
+          running: false,
+          cancelling: false,
+          finishedAt: new Date().toISOString(),
+          lastUpdatedAt: new Date().toISOString(),
+          result: fullResult,
+        };
+        return fullResult;
+      } catch (error) {
+        activeDeleteJob = {
+          ...activeDeleteJob,
+          running: false,
+          cancelling: false,
+          finishedAt: new Date().toISOString(),
+          lastUpdatedAt: new Date().toISOString(),
+          error: error?.message ?? String(error),
+        };
+        throw error;
+      } finally {
+        activeBackupMutations = Math.max(0, activeBackupMutations - 1);
+        if (activeDeleteController === controller) {
+          activeDeleteController = null;
+        }
+        if (activeDeletePromise === jobPromise) {
+          activeDeletePromise = null;
+        }
+      }
+    })();
+
+    activeDeletePromise = jobPromise;
+    return jobPromise;
+  }
+
   async function triggerImmichRescanIfEnabled(config) {
     if (!config.autoScanImmichAfterDelete || !config.immichApiKey) {
       return { immichScanTriggered: false, immichScanError: null };
@@ -688,8 +806,12 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
     }
   }
 
-  async function reindexRestoredFile(filePath, config, knownSha256 = null) {
-    const matchingRoot = config.sourceFolders.find((root) => isPathInside(filePath, root));
+  async function reindexRestoredFile(filePath, config, knownSha256 = null, scope = 'source') {
+    const targetScope = scope === 'backup' ? 'backup' : 'source';
+    const roots = targetScope === 'backup' ? config.backupFolders : config.sourceFolders;
+    const matchingRoot = (roots || [])
+      .filter((root) => root && isPathInside(filePath, root))
+      .sort((a, b) => b.length - a.length)[0];
     if (!matchingRoot) {
       return;
     }
@@ -702,7 +824,7 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
       typeof knownSha256 === 'string' && knownSha256.length > 0 ? knownSha256 : await hashFileSha256(filePath);
     db.upsertFile({
       path: filePath,
-      scope: 'source',
+      scope: targetScope,
       rootPath: matchingRoot,
       relativePath: path.relative(matchingRoot, filePath),
       fileName: path.basename(filePath),
@@ -834,16 +956,19 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
       }
 
       if (method === 'GET' && pathname === '/api/badges') {
+        const config = await configStore.load();
         const duplicateSummary = db.getExactDuplicateSummary('source');
         const quarantine = db.getActiveQuarantineStats();
         const sourceStats = db.getScopeStats('source');
         const missingBackupCount = db.getMissingBackupCount();
+        const mirrorCounts = getActionableMirrorCount({ db, sourceFolders: config.sourceFolders });
         const auditSummary = auditLogger.getSummary();
         sendJson(res, 200, {
           exactGroups: duplicateSummary.totalGroups,
           quarantineActiveCount: quarantine.activeCount,
           recycleBinCount: quarantine.recycleBinCount,
           missingBackupCount,
+          pendingMirrorCount: mirrorCounts.actionableCount,
           totalSourceFiles: sourceStats.totalFiles,
           auditTotalCount: auditSummary.totalCount,
         });
@@ -861,6 +986,7 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
         const duplicateSummary = db.getExactDuplicateSummary('source');
         const quarantine = db.getActiveQuarantineStats();
         const missingBackupCount = db.getMissingBackupCount();
+        const mirrorCounts = getActionableMirrorCount({ db, sourceFolders: config.sourceFolders });
         const auditSummary = auditLogger.getSummary();
         const client = new ImmichClient({ url: config.immichUrl, apiKey: config.immichApiKey, fetchImpl });
         const immich = await client.getStatus();
@@ -877,6 +1003,7 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
           backupAvailability,
           duplicateSummary,
           missingBackupCount,
+          pendingMirrorCount: mirrorCounts.actionableCount,
           quarantine,
           auditSummary,
           activeScan,
@@ -945,6 +1072,10 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
 
         if (activeCopyJob?.running && scopesToRun.includes('backup')) {
           sendError(res, 409, 'Cannot start a backup scan while a backup copy job is running');
+          return;
+        }
+        if (activeBackupMutations > 0 && scopesToRun.includes('backup')) {
+          sendError(res, 409, 'Cannot start a backup scan while backup mirror-delete or restore is in progress');
           return;
         }
         if (activeSourceMutations > 0 && scopesToRun.includes('source')) {
@@ -1178,6 +1309,10 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
       if (method === 'POST' && pathname === '/api/soft-delete') {
         const config = await configStore.load();
         const body = await readJsonBody(req);
+        if (isClosing) {
+          sendError(res, 503, 'Server is shutting down');
+          return;
+        }
         if (isScanActiveForScope('source')) {
           sendError(res, 409, 'Cannot soft-delete files while a PC folder scan is running — wait or cancel the scan first');
           return;
@@ -1194,20 +1329,22 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
         activeSourceMutations += 1;
         let result;
         try {
-          result = await softDeleteFiles({
-            db,
-            paths,
-            config,
-            reason: typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : 'duplicate',
-            mode: body.mode === 'recycle-bin' || body.mode === 'quarantine' ? body.mode : config.softDeleteMode,
-            auditLogger,
-          });
+          result = await trackMutation(() =>
+            softDeleteFiles({
+              db,
+              paths,
+              config,
+              reason: typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : 'duplicate',
+              mode: body.mode === 'recycle-bin' || body.mode === 'quarantine' ? body.mode : config.softDeleteMode,
+              auditLogger,
+            }),
+          );
         } finally {
-          activeSourceMutations -= 1;
+          activeSourceMutations = Math.max(0, activeSourceMutations - 1);
         }
 
         const immichScan =
-          result.deleted.length > 0
+          !isClosing && result.deleted.length > 0
             ? await triggerImmichRescanIfEnabled(config)
             : { immichScanTriggered: false, immichScanError: null };
 
@@ -1222,11 +1359,40 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
         const visibleEntries = includeHistory
           ? rawEntries
           : rawEntries.filter((entry) => entry.mode === 'quarantine');
-        const entries = visibleEntries.map((entry) => ({
-          ...entry,
-          previewable: entry.quarantinePath ? isBrowserPreviewable(entry.quarantinePath) : false,
-          mediaType: entry.quarantinePath ? classifyMediaType(entry.quarantinePath) : null,
-        }));
+        const hasBackupEntries = visibleEntries.some((entry) => entry.scope === 'backup');
+        const availableBackupRoots = [];
+        if (hasBackupEntries) {
+          const configuredRoots = (config.backupFolders || []).filter(Boolean);
+          const realRoots = await resolveRealRoots(configuredRoots);
+          for (let idx = 0; idx < configuredRoots.length; idx += 1) {
+            const logicalRoot = configuredRoots[idx];
+            const realRoot = realRoots[idx];
+            if (
+              (await pathExists(logicalRoot)) &&
+              (await pathExists(path.join(logicalRoot, BACKUP_QUARANTINE_DIR_NAME)))
+            ) {
+              availableBackupRoots.push(logicalRoot);
+              if (realRoot && normalizeComparePath(realRoot) !== normalizeComparePath(logicalRoot)) {
+                availableBackupRoots.push(realRoot);
+              }
+            }
+          }
+        }
+        const entries = visibleEntries.map((entry) => {
+          const isBackup = entry.scope === 'backup';
+          const backupAvailable = !isBackup
+            ? true
+            : Boolean(
+                entry.quarantinePath &&
+                  availableBackupRoots.some((root) => isPathInside(entry.quarantinePath, root)),
+              );
+          return {
+            ...entry,
+            backupAvailable,
+            previewable: entry.quarantinePath ? isBrowserPreviewable(entry.quarantinePath) : false,
+            mediaType: entry.quarantinePath ? classifyMediaType(entry.quarantinePath) : null,
+          };
+        });
         sendJson(res, 200, {
           entries,
           quarantineDir: config.quarantineDir,
@@ -1238,24 +1404,58 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
       const restoreMatch = /^\/api\/quarantine\/([^/]+)\/restore$/.exec(pathname);
       if (method === 'POST' && restoreMatch) {
         const config = await configStore.load();
-        if (isScanActiveForScope('source')) {
+        if (isClosing) {
+          sendError(res, 503, 'Server is shutting down');
+          return;
+        }
+        const id = decodeUriSegment(restoreMatch[1]);
+        const existingEntry = db.getSoftDeleteById(id);
+        const entryScope = existingEntry?.scope === 'backup' ? 'backup' : 'source';
+        if (entryScope === 'backup') {
+          if (isScanActiveForScope('backup')) {
+            sendError(res, 409, 'Cannot restore backup files while a backup folder scan is running — wait or cancel the scan first');
+            return;
+          }
+          if (activeCopyJob?.running) {
+            sendError(res, 409, 'Cannot restore backup files while a backup copy job is running — wait or cancel it first');
+            return;
+          }
+        } else if (isScanActiveForScope('source')) {
           sendError(res, 409, 'Cannot restore files while a PC folder scan is running — wait or cancel the scan first');
           return;
         }
         if (activeDeleteJob?.running) {
-          sendError(res, 409, 'Cannot restore files while a bulk soft-delete job is running — wait or cancel it first');
+          sendError(res, 409, 'Cannot restore files while a bulk delete job is running — wait or cancel it first');
           return;
         }
-        const id = decodeUriSegment(restoreMatch[1]);
-        activeSourceMutations += 1;
+        if (entryScope === 'backup') {
+          activeBackupMutations += 1;
+        } else {
+          activeSourceMutations += 1;
+        }
         let restored;
         try {
-          restored = await restoreSoftDeleteEntry({ db, id, auditLogger });
-          await reindexRestoredFile(restored.restoredPath, config, restored.sha256).catch(() => {});
+          restored = await trackMutation(async () => {
+            const resEntry = await restoreSoftDeleteEntry({
+              db,
+              id,
+              backupFolders: config.backupFolders,
+              auditLogger,
+            });
+            await reindexRestoredFile(resEntry.restoredPath, config, resEntry.sha256, resEntry.scope).catch(() => {});
+            return resEntry;
+          });
         } finally {
-          activeSourceMutations -= 1;
+          if (entryScope === 'backup') {
+            activeBackupMutations = Math.max(0, activeBackupMutations - 1);
+          } else {
+            activeSourceMutations = Math.max(0, activeSourceMutations - 1);
+          }
         }
-        const immichScan = await triggerImmichRescanIfEnabled(config);
+        const immichScan =
+          !isClosing && restored.scope === 'source'
+            ? await triggerImmichRescanIfEnabled(config)
+            : { immichScanTriggered: false, immichScanError: null };
         sendJson(res, 200, { ...restored, ...immichScan });
         return;
       }
@@ -1263,36 +1463,71 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
       if (method === 'POST' && pathname === '/api/quarantine/restore-batch') {
         const config = await configStore.load();
         const body = await readJsonBody(req);
-        if (isScanActiveForScope('source')) {
-          sendError(res, 409, 'Cannot restore files while a PC folder scan is running — wait or cancel the scan first');
+        if (isClosing) {
+          sendError(res, 503, 'Server is shutting down');
           return;
         }
         if (activeDeleteJob?.running) {
-          sendError(res, 409, 'Cannot restore files while a bulk soft-delete job is running — wait or cancel it first');
+          sendError(res, 409, 'Cannot restore files while a bulk delete job is running — wait or cancel it first');
           return;
         }
         const batchId = typeof body.batchId === 'string' ? body.batchId : '';
         const active = db
           .listSoftDeletes({ includeHistory: false })
           .filter((item) => item.batchId === batchId && item.mode === 'quarantine');
+        const hasSource = active.some((item) => (item.scope || 'source') === 'source');
+        const hasBackup = active.some((item) => item.scope === 'backup');
+        if (hasSource && isScanActiveForScope('source')) {
+          sendError(res, 409, 'Cannot restore files while a PC folder scan is running — wait or cancel the scan first');
+          return;
+        }
+        if (hasBackup && isScanActiveForScope('backup')) {
+          sendError(res, 409, 'Cannot restore backup files while a backup folder scan is running — wait or cancel the scan first');
+          return;
+        }
+        if (hasBackup && activeCopyJob?.running) {
+          sendError(res, 409, 'Cannot restore backup files while a backup copy job is running — wait or cancel it first');
+          return;
+        }
         const restored = [];
         const errors = [];
-        activeSourceMutations += 1;
-        try {
-          for (const item of active) {
-            try {
-              const result = await restoreSoftDeleteEntry({ db, id: item.id, auditLogger });
-              await reindexRestoredFile(result.restoredPath, config, result.sha256).catch(() => {});
-              restored.push(result);
-            } catch (error) {
-              errors.push({ id: item.id, message: error?.message ?? String(error) });
-            }
-          }
-        } finally {
-          activeSourceMutations -= 1;
+        if (hasSource) {
+          activeSourceMutations += 1;
         }
+        if (hasBackup) {
+          activeBackupMutations += 1;
+        }
+        try {
+          await trackMutation(async () => {
+            for (const item of active) {
+              if (isClosing) {
+                break;
+              }
+              try {
+                const result = await restoreSoftDeleteEntry({
+                  db,
+                  id: item.id,
+                  backupFolders: config.backupFolders,
+                  auditLogger,
+                });
+                await reindexRestoredFile(result.restoredPath, config, result.sha256, result.scope).catch(() => {});
+                restored.push(result);
+              } catch (error) {
+                errors.push({ id: item.id, message: error?.message ?? String(error) });
+              }
+            }
+          });
+        } finally {
+          if (hasSource) {
+            activeSourceMutations = Math.max(0, activeSourceMutations - 1);
+          }
+          if (hasBackup) {
+            activeBackupMutations = Math.max(0, activeBackupMutations - 1);
+          }
+        }
+        const restoredSource = restored.some((item) => (item.scope || 'source') === 'source');
         const immichScan =
-          restored.length > 0
+          !isClosing && restoredSource
             ? await triggerImmichRescanIfEnabled(config)
             : { immichScanTriggered: false, immichScanError: null };
         sendJson(res, 200, { batchId, restored, errors, ...immichScan });
@@ -1300,26 +1535,45 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
       }
 
       if (method === 'POST' && pathname === '/api/quarantine/purge-all') {
+        const config = await configStore.load();
+        if (isClosing) {
+          sendError(res, 503, 'Server is shutting down');
+          return;
+        }
         const active = db
           .listSoftDeletes({ includeHistory: false })
           .filter((item) => item.mode === 'quarantine' && item.quarantinePath);
         const purged = [];
         const errors = [];
-        for (const item of active) {
-          try {
-            purged.push(await purgeSoftDeleteEntry({ db, id: item.id, auditLogger }));
-          } catch (error) {
-            errors.push({ id: item.id, message: error?.message ?? String(error) });
+        await trackMutation(async () => {
+          for (const item of active) {
+            if (isClosing) {
+              break;
+            }
+            try {
+              purged.push(
+                await purgeSoftDeleteEntry({ db, id: item.id, auditLogger, backupFolders: config.backupFolders }),
+              );
+            } catch (error) {
+              errors.push({ id: item.id, message: error?.message ?? String(error) });
+            }
           }
-        }
+        });
         sendJson(res, 200, { purgedCount: purged.length, errors });
         return;
       }
 
       const purgeMatch = /^\/api\/quarantine\/([^/]+)$/.exec(pathname);
       if (method === 'DELETE' && purgeMatch) {
+        const config = await configStore.load();
+        if (isClosing) {
+          sendError(res, 503, 'Server is shutting down');
+          return;
+        }
         const id = decodeUriSegment(purgeMatch[1]);
-        const result = await purgeSoftDeleteEntry({ db, id, auditLogger });
+        const result = await trackMutation(() =>
+          purgeSoftDeleteEntry({ db, id, auditLogger, backupFolders: config.backupFolders }),
+        );
         sendJson(res, 200, result);
         return;
       }
@@ -1344,6 +1598,183 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
           relocatedOffset,
         });
         sendJson(res, 200, report);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/backup/mirror-plan') {
+        const config = await configStore.load();
+        const limit = parseClampedInt(parsedUrl.searchParams.get('limit'), 100, 1, 500);
+        const exactOffset = parseClampedInt(parsedUrl.searchParams.get('exactOffset'), 0, 0, 1_000_000);
+        const manualOffset = parseClampedInt(parsedUrl.searchParams.get('manualOffset'), 0, 0, 1_000_000);
+        const report = await buildBackupMirrorReport({
+          db,
+          sourceFolders: config.sourceFolders,
+          backupFolders: config.backupFolders,
+          limit,
+          exactOffset,
+          manualOffset,
+        });
+        sendJson(res, 200, report);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/backup/mirror-plan') {
+        const config = await configStore.load();
+        const body = await readJsonBody(req);
+        const plan = await planBackupMirrorExecution({
+          db,
+          sourceFolders: config.sourceFolders,
+          backupFolders: config.backupFolders,
+          includeAllExact: Boolean(body.includeAllExact),
+          excludedExactIntentIds: Array.isArray(body.excludedExactIntentIds) ? body.excludedExactIntentIds : [],
+          selections: Array.isArray(body.selections) ? body.selections : [],
+        });
+        const { items: _items, ...publicPlan } = plan;
+        sendJson(res, 200, publicPlan);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/backup/mirror-delete') {
+        const config = await configStore.load();
+        const body = await readJsonBody(req);
+        if (isClosing) {
+          sendError(res, 503, 'Server is shutting down');
+          return;
+        }
+        if (isScanActiveForScope('backup')) {
+          sendError(res, 409, 'Cannot mirror-delete on backup while a backup scan is running — wait or cancel the scan first');
+          return;
+        }
+        if (activeCopyJob?.running) {
+          sendError(res, 409, 'Cannot mirror-delete on backup while a backup copy job is running — wait or cancel it first');
+          return;
+        }
+        if (activeDeleteJob?.running) {
+          sendError(res, 409, 'A bulk delete job is already running — wait or cancel it first');
+          return;
+        }
+        if (activeBackupMutations > 0) {
+          sendError(res, 409, 'Another backup mirror-delete or restore operation is already in progress');
+          return;
+        }
+
+        const plan = await planBackupMirrorExecution({
+          db,
+          sourceFolders: config.sourceFolders,
+          backupFolders: config.backupFolders,
+          includeAllExact: Boolean(body.includeAllExact),
+          excludedExactIntentIds: Array.isArray(body.excludedExactIntentIds) ? body.excludedExactIntentIds : [],
+          selections: Array.isArray(body.selections) ? body.selections : [],
+        });
+
+        if (isClosing) {
+          sendError(res, 503, 'Server is shutting down');
+          return;
+        }
+        if (isScanActiveForScope('backup')) {
+          sendError(res, 409, 'Cannot mirror-delete on backup while a backup scan is running — wait or cancel the scan first');
+          return;
+        }
+        if (activeCopyJob?.running) {
+          sendError(res, 409, 'Cannot mirror-delete on backup while a backup copy job is running — wait or cancel it first');
+          return;
+        }
+        if (activeDeleteJob?.running) {
+          sendError(res, 409, 'A bulk delete job is already running — wait or cancel it first');
+          return;
+        }
+        if (activeBackupMutations > 0) {
+          sendError(res, 409, 'Another backup mirror-delete or restore operation is already in progress');
+          return;
+        }
+
+        if (
+          typeof body.expectedPlanToken === 'string' &&
+          body.expectedPlanToken.length > 0 &&
+          plan.planToken !== body.expectedPlanToken
+        ) {
+          sendError(res, 409, 'Backup library or mirror selections changed since preview — please review the updated plan');
+          return;
+        }
+
+        if (plan.fileCount === 0) {
+          sendJson(res, 200, {
+            started: false,
+            fileCount: 0,
+            message: 'No eligible backup files to mirror-delete',
+          });
+          return;
+        }
+
+        const summaryLabel = `Mirror-delete ${plan.fileCount.toLocaleString()} file(s) on External Backup`;
+        const jobPromise = startBackupMirrorDeleteJob({
+          items: plan.items,
+          config,
+          summaryLabel,
+          totalBytes: plan.totalBytes,
+        });
+
+        if (parsedUrl.searchParams.get('wait') === 'true') {
+          const result = await jobPromise;
+          sendJson(res, 200, { started: true, ...result, activeDeleteJob });
+          return;
+        }
+        jobPromise.catch(() => {});
+        sendJson(res, 202, { started: true, activeDeleteJob });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/backup/mirror-dismiss') {
+        const config = await configStore.load();
+        const body = await readJsonBody(req);
+        if (isClosing) {
+          sendError(res, 503, 'Server is shutting down');
+          return;
+        }
+        if ((activeDeleteJob?.running && activeDeleteJob.scope === 'backup') || activeBackupMutations > 0) {
+          sendError(res, 409, 'Cannot dismiss mirror-delete intents while a backup mirror-delete or restore is running');
+          return;
+        }
+        const idsToDismiss = new Set();
+        if (Array.isArray(body.intentIds)) {
+          for (const id of body.intentIds) {
+            if (typeof id === 'string' && id.trim()) {
+              idsToDismiss.add(id.trim());
+            }
+          }
+        }
+        if (body.dismissAllManual === true) {
+          const manualIds = await getMirrorIntentIdsByBucket({
+            db,
+            sourceFolders: config.sourceFolders,
+            backupFolders: config.backupFolders,
+            bucket: 'manual',
+          });
+          for (const id of manualIds) {
+            idsToDismiss.add(id);
+          }
+        }
+        if (body.dismissAllAbsent === true) {
+          const absentIds = await getMirrorIntentIdsByBucket({
+            db,
+            sourceFolders: config.sourceFolders,
+            backupFolders: config.backupFolders,
+            bucket: 'absent',
+          });
+          for (const id of absentIds) {
+            idsToDismiss.add(id);
+          }
+        }
+        if (isClosing) {
+          sendError(res, 503, 'Server is shutting down');
+          return;
+        }
+        if ((activeDeleteJob?.running && activeDeleteJob.scope === 'backup') || activeBackupMutations > 0) {
+          sendError(res, 409, 'Cannot dismiss mirror-delete intents while a backup mirror-delete or restore is running');
+          return;
+        }
+        const dismissedCount = db.dismissMirrorDeletions([...idsToDismiss]);
+        sendJson(res, 200, { dismissedCount });
         return;
       }
 
@@ -1413,6 +1844,10 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
           sendError(res, 409, 'Cannot copy files to backup while a backup scan is running — wait or cancel the scan first');
           return;
         }
+        if ((activeDeleteJob?.running && activeDeleteJob.scope === 'backup') || activeBackupMutations > 0) {
+          sendError(res, 409, 'Cannot copy files to backup while a backup mirror-delete or restore is running');
+          return;
+        }
         const paths = Array.isArray(body.paths) ? body.paths : [];
         if (paths.length === 0) {
           sendError(res, 400, 'At least one file path is required');
@@ -1477,12 +1912,20 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
         }
         await assertDestinationInsideRoot(resolvedSubfolder, realBackupRoot);
 
+        if (isClosing) {
+          sendError(res, 503, 'Server is shutting down');
+          return;
+        }
         if (activeCopyJob?.running) {
           sendError(res, 409, 'A backup copy job is already running');
           return;
         }
         if (isScanActiveForScope('backup')) {
           sendError(res, 409, 'Cannot copy files to backup while a backup scan is running — wait or cancel the scan first');
+          return;
+        }
+        if ((activeDeleteJob?.running && activeDeleteJob.scope === 'backup') || activeBackupMutations > 0) {
+          sendError(res, 409, 'Cannot copy files to backup while a backup mirror-delete or restore is running');
           return;
         }
 
@@ -1759,6 +2202,9 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
       }
       if (activeDeletePromise) {
         await activeDeletePromise.catch(() => {});
+      }
+      if (activeMutationPromises.size > 0) {
+        await Promise.allSettled([...activeMutationPromises]);
       }
       await auditLogger.flush();
       await new Promise((resolve) => {

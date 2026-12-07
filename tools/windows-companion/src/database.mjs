@@ -56,6 +56,7 @@ export class CompanionDatabase {
         sha256 TEXT,
         size INTEGER NOT NULL DEFAULT 0,
         mode TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'source',
         reason TEXT NOT NULL,
         deleted_at TEXT NOT NULL,
         restored_at TEXT,
@@ -67,6 +68,28 @@ export class CompanionDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_soft_deletes_active
         ON soft_deletes (restored_at, purged_at, mode);
+
+      CREATE TABLE IF NOT EXISTS mirror_deletions (
+        id TEXT PRIMARY KEY,
+        soft_delete_id TEXT UNIQUE,
+        source_path TEXT NOT NULL,
+        source_path_key TEXT NOT NULL,
+        source_root_path TEXT NOT NULL DEFAULT '',
+        relative_path TEXT NOT NULL DEFAULT '',
+        sha256 TEXT NOT NULL,
+        size INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL,
+        resolved_at TEXT,
+        backup_path TEXT,
+        backup_soft_delete_id TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_mirror_deletions_status_sha
+        ON mirror_deletions (status, sha256);
+
+      CREATE INDEX IF NOT EXISTS idx_mirror_deletions_backup_sd
+        ON mirror_deletions (backup_soft_delete_id);
 
       CREATE TABLE IF NOT EXISTS scan_history (
         id TEXT PRIMARY KEY,
@@ -164,6 +187,47 @@ export class CompanionDatabase {
     }
 
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_indexed_files_scope_dir_key ON indexed_files (scope, dir_key);');
+
+    const softDeleteColumns = this.db.prepare('PRAGMA table_info(soft_deletes)').all();
+    const softDeleteColNames = new Set(softDeleteColumns.map((col) => col.name));
+    if (!softDeleteColNames.has('scope')) {
+      this.db.exec("ALTER TABLE soft_deletes ADD COLUMN scope TEXT NOT NULL DEFAULT 'source'");
+    }
+
+    const legacyMirrorRows = this.db
+      .prepare(
+        `SELECT sd.id, sd.original_path, sd.sha256, sd.size, sd.deleted_at
+         FROM soft_deletes sd
+         WHERE sd.scope = 'source'
+           AND sd.restored_at IS NULL
+           AND sd.sha256 IS NOT NULL
+           AND sd.sha256 != ''
+           AND NOT EXISTS (
+             SELECT 1 FROM mirror_deletions md WHERE md.soft_delete_id = sd.id
+           )`,
+      )
+      .all();
+    if (legacyMirrorRows.length > 0) {
+      this.runInTransaction(() => {
+        const insertLegacyMirror = this.db.prepare(
+          `INSERT OR IGNORE INTO mirror_deletions (
+            id, soft_delete_id, source_path, source_path_key, source_root_path, relative_path,
+            sha256, size, status, created_at
+          ) VALUES (?, ?, ?, ?, '', '', ?, ?, 'pending', ?)`,
+        );
+        for (const row of legacyMirrorRows) {
+          insertLegacyMirror.run(
+            `mirror-${row.id}`,
+            row.id,
+            row.original_path,
+            normalizeComparePath(row.original_path),
+            row.sha256,
+            Number(row.size ?? 0),
+            row.deleted_at,
+          );
+        }
+      });
+    }
 
     const scanColumns = this.db.prepare('PRAGMA table_info(scan_history)').all();
     const scanColNames = new Set(scanColumns.map((col) => col.name));
@@ -292,21 +356,27 @@ export class CompanionDatabase {
              WHERE b.scope = 'backup' AND b.sha256 = s.sha256
            )`,
       ),
+      countFilesByScope: this.db.prepare(
+        'SELECT COUNT(*) AS count FROM indexed_files WHERE scope = ?',
+      ),
+      countHashInScope: this.db.prepare(
+        'SELECT COUNT(*) AS count FROM indexed_files WHERE scope = ? AND sha256 = ?',
+      ),
       insertSoftDelete: this.db.prepare(
         `INSERT INTO soft_deletes (
-          id, batch_id, original_path, quarantine_path, sha256, size, mode, reason, deleted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, batch_id, original_path, quarantine_path, sha256, size, mode, scope, reason, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ),
       getSoftDeleteById: this.db.prepare(
         `SELECT id, batch_id AS batchId, original_path AS originalPath,
-                quarantine_path AS quarantinePath, sha256, size, mode, reason,
+                quarantine_path AS quarantinePath, sha256, size, mode, scope, reason,
                 deleted_at AS deletedAt, restored_at AS restoredAt, purged_at AS purgedAt
          FROM soft_deletes
          WHERE id = ?`,
       ),
       listSoftDeletesActive: this.db.prepare(
         `SELECT id, batch_id AS batchId, original_path AS originalPath,
-                quarantine_path AS quarantinePath, sha256, size, mode, reason,
+                quarantine_path AS quarantinePath, sha256, size, mode, scope, reason,
                 deleted_at AS deletedAt, restored_at AS restoredAt, purged_at AS purgedAt
          FROM soft_deletes
          WHERE restored_at IS NULL AND purged_at IS NULL
@@ -314,7 +384,7 @@ export class CompanionDatabase {
       ),
       listSoftDeletesAll: this.db.prepare(
         `SELECT id, batch_id AS batchId, original_path AS originalPath,
-                quarantine_path AS quarantinePath, sha256, size, mode, reason,
+                quarantine_path AS quarantinePath, sha256, size, mode, scope, reason,
                 deleted_at AS deletedAt, restored_at AS restoredAt, purged_at AS purgedAt
          FROM soft_deletes
          ORDER BY deleted_at DESC`,
@@ -329,6 +399,73 @@ export class CompanionDatabase {
       ),
       markSoftDeleteRestored: this.db.prepare('UPDATE soft_deletes SET restored_at = ? WHERE id = ?'),
       markSoftDeletePurged: this.db.prepare('UPDATE soft_deletes SET purged_at = ? WHERE id = ?'),
+      insertMirrorDeletion: this.db.prepare(
+        `INSERT OR IGNORE INTO mirror_deletions (
+          id, soft_delete_id, source_path, source_path_key, source_root_path, relative_path,
+          sha256, size, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+      ),
+      getMirrorDeletionById: this.db.prepare(
+        `SELECT id, soft_delete_id AS softDeleteId, source_path AS sourcePath,
+                source_path_key AS sourcePathKey, source_root_path AS sourceRootPath,
+                relative_path AS relativePath, sha256, size, status,
+                created_at AS createdAt, resolved_at AS resolvedAt,
+                backup_path AS backupPath, backup_soft_delete_id AS backupSoftDeleteId
+         FROM mirror_deletions
+         WHERE id = ?`,
+      ),
+      listMirrorDeletionsByStatus: this.db.prepare(
+        `SELECT id, soft_delete_id AS softDeleteId, source_path AS sourcePath,
+                source_path_key AS sourcePathKey, source_root_path AS sourceRootPath,
+                relative_path AS relativePath, sha256, size, status,
+                created_at AS createdAt, resolved_at AS resolvedAt,
+                backup_path AS backupPath, backup_soft_delete_id AS backupSoftDeleteId
+         FROM mirror_deletions
+         WHERE status = ?
+         ORDER BY created_at ASC, source_path ASC, id ASC`,
+      ),
+      listMirrorDeletionsAll: this.db.prepare(
+        `SELECT id, soft_delete_id AS softDeleteId, source_path AS sourcePath,
+                source_path_key AS sourcePathKey, source_root_path AS sourceRootPath,
+                relative_path AS relativePath, sha256, size, status,
+                created_at AS createdAt, resolved_at AS resolvedAt,
+                backup_path AS backupPath, backup_soft_delete_id AS backupSoftDeleteId
+         FROM mirror_deletions
+         ORDER BY created_at DESC, id DESC`,
+      ),
+      getPendingMirrorDeletionCount: this.db.prepare(
+        "SELECT COUNT(*) AS count FROM mirror_deletions WHERE status = 'pending'",
+      ),
+      markMirrorDeletionApplied: this.db.prepare(
+        `UPDATE mirror_deletions
+         SET status = 'applied', resolved_at = ?, backup_path = ?, backup_soft_delete_id = ?
+         WHERE id = ? AND status = 'pending'`,
+      ),
+      cancelMirrorDeletionBySoftDeleteId: this.db.prepare(
+        `UPDATE mirror_deletions
+         SET status = 'cancelled', resolved_at = ?
+         WHERE soft_delete_id = ? AND status = 'pending'`,
+      ),
+      reopenMirrorDeletionByBackupSoftDeleteId: this.db.prepare(
+        `UPDATE mirror_deletions
+         SET status = CASE
+               WHEN EXISTS (
+                 SELECT 1 FROM soft_deletes sd
+                 WHERE sd.id = mirror_deletions.soft_delete_id AND sd.restored_at IS NOT NULL
+               ) THEN 'cancelled'
+               ELSE 'pending'
+             END,
+             resolved_at = CASE
+               WHEN EXISTS (
+                 SELECT 1 FROM soft_deletes sd
+                 WHERE sd.id = mirror_deletions.soft_delete_id AND sd.restored_at IS NOT NULL
+               ) THEN ?
+               ELSE NULL
+             END,
+             backup_path = NULL,
+             backup_soft_delete_id = NULL
+         WHERE backup_soft_delete_id = ? AND status = 'applied'`,
+      ),
       insertScanRecord: this.db.prepare(
         `INSERT INTO scan_history (
           id, scope, requested_scope, roots_json, started_at, finished_at, discovered_files, total_files,
@@ -393,7 +530,8 @@ export class CompanionDatabase {
           COALESCE(SUM(CASE WHEN action = 'soft_delete' AND status = 'success' THEN 1 ELSE 0 END), 0) AS softDeleteCount,
           COALESCE(SUM(CASE WHEN action = 'restore' AND status = 'success' THEN 1 ELSE 0 END), 0) AS restoreCount,
           COALESCE(SUM(CASE WHEN action = 'purge' AND status = 'success' THEN 1 ELSE 0 END), 0) AS purgeCount,
-          COALESCE(SUM(CASE WHEN action = 'backup_copy' AND status = 'success' THEN 1 ELSE 0 END), 0) AS backupCopyCount
+          COALESCE(SUM(CASE WHEN action = 'backup_copy' AND status = 'success' THEN 1 ELSE 0 END), 0) AS backupCopyCount,
+          COALESCE(SUM(CASE WHEN action = 'backup_mirror_delete' AND status = 'success' THEN 1 ELSE 0 END), 0) AS backupMirrorDeleteCount
          FROM audit_logs`,
       ),
     };
@@ -757,6 +895,41 @@ export class CompanionDatabase {
     return Number(row?.missingCount ?? 0);
   }
 
+  countFilesByScope(scope) {
+    const row = this.stmts.countFilesByScope.get(scope);
+    return Number(row?.count ?? 0);
+  }
+
+  getHashCountsByScopeAndHashes(scope, hashes) {
+    const counts = new Map();
+    if (!Array.isArray(hashes) || hashes.length === 0) {
+      return counts;
+    }
+    const chunkSize = 500;
+    for (let i = 0; i < hashes.length; i += chunkSize) {
+      const chunk = hashes.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(
+          `SELECT sha256, COUNT(*) AS count
+           FROM indexed_files
+           WHERE scope = ?
+             AND sha256 IN (${placeholders})
+           GROUP BY sha256`,
+        )
+        .all(scope, ...chunk);
+      for (const row of rows) {
+        counts.set(row.sha256, Number(row.count ?? 0));
+      }
+    }
+    return counts;
+  }
+
+  countHashInScope(scope, sha256) {
+    const row = this.stmts.countHashInScope.get(scope, sha256);
+    return Number(row?.count ?? 0);
+  }
+
   getScopeStats(scope) {
     const row = this.stmts.getScopeStats.get(scope);
     return {
@@ -777,6 +950,7 @@ export class CompanionDatabase {
       entry.sha256 ?? null,
       entry.size ?? 0,
       entry.mode,
+      entry.scope === 'backup' ? 'backup' : 'source',
       entry.reason,
       entry.deletedAt,
     );
@@ -805,6 +979,76 @@ export class CompanionDatabase {
 
   markSoftDeletePurged(id, timestamp) {
     this.stmts.markSoftDeletePurged.run(timestamp, id);
+  }
+
+  insertMirrorDeletion(entry) {
+    this.stmts.insertMirrorDeletion.run(
+      entry.id,
+      entry.softDeleteId ?? null,
+      entry.sourcePath,
+      normalizeComparePath(entry.sourcePath),
+      entry.sourceRootPath ?? '',
+      entry.relativePath ?? '',
+      entry.sha256,
+      Number(entry.size ?? 0),
+      entry.createdAt,
+    );
+  }
+
+  getMirrorDeletionById(id) {
+    return this.stmts.getMirrorDeletionById.get(id) ?? null;
+  }
+
+  listMirrorDeletions({ status = 'pending' } = {}) {
+    const rows = status === 'all' ? this.stmts.listMirrorDeletionsAll.all() : this.stmts.listMirrorDeletionsByStatus.all(status);
+    return rows.map((row) => ({
+      ...row,
+      size: Number(row.size ?? 0),
+    }));
+  }
+
+  getPendingMirrorDeletionCount() {
+    const row = this.stmts.getPendingMirrorDeletionCount.get();
+    return Number(row?.count ?? 0);
+  }
+
+  markMirrorDeletionApplied(id, { resolvedAt, backupPath, backupSoftDeleteId }) {
+    const result = this.stmts.markMirrorDeletionApplied.run(resolvedAt, backupPath, backupSoftDeleteId, id);
+    return Number(result.changes ?? 0);
+  }
+
+  cancelMirrorDeletionBySoftDeleteId(softDeleteId, resolvedAt) {
+    const result = this.stmts.cancelMirrorDeletionBySoftDeleteId.run(resolvedAt, softDeleteId);
+    return Number(result.changes ?? 0);
+  }
+
+  reopenMirrorDeletionByBackupSoftDeleteId(backupSoftDeleteId, resolvedAt = new Date().toISOString()) {
+    const result = this.stmts.reopenMirrorDeletionByBackupSoftDeleteId.run(resolvedAt, backupSoftDeleteId);
+    return Number(result.changes ?? 0);
+  }
+
+  dismissMirrorDeletions(ids, resolvedAt = new Date().toISOString()) {
+    const cleanIds = [...new Set((ids || []).filter((id) => typeof id === 'string' && id.length > 0))];
+    if (cleanIds.length === 0) {
+      return 0;
+    }
+    let changed = 0;
+    const chunkSize = 400;
+    this.runInTransaction(() => {
+      for (let i = 0; i < cleanIds.length; i += chunkSize) {
+        const chunk = cleanIds.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const res = this.db
+          .prepare(
+            `UPDATE mirror_deletions
+             SET status = 'dismissed', resolved_at = ?
+             WHERE status = 'pending' AND id IN (${placeholders})`,
+          )
+          .run(resolvedAt, ...chunk);
+        changed += Number(res.changes ?? 0);
+      }
+    });
+    return changed;
   }
 
   mapScanRow(row) {
@@ -1023,6 +1267,7 @@ export class CompanionDatabase {
       restoreCount: Number(row?.restoreCount ?? 0),
       purgeCount: Number(row?.purgeCount ?? 0),
       backupCopyCount: Number(row?.backupCopyCount ?? 0),
+      backupMirrorDeleteCount: Number(row?.backupMirrorDeleteCount ?? 0),
     };
   }
 }

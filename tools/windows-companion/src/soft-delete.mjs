@@ -1,14 +1,16 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFile, mkdir, rename, unlink } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { isPathInside } from './config.mjs';
 import {
   pathExists,
   resolveCollisionFreePath,
   resolveRealRoots,
   validateRealFileInsideRoots,
 } from './fs-utils.mjs';
+import { BACKUP_QUARANTINE_DIR_NAME } from './media.mjs';
 import { hashFileSha256 } from './scanner.mjs';
 
 const defaultExecFileAsync = promisify(execFile);
@@ -269,12 +271,32 @@ export async function softDeleteFiles({
         sha256,
         size,
         mode: selectedMode,
+        scope: 'source',
         reason,
         deletedAt: new Date().toISOString(),
       };
+      const sourceRootPath =
+        allowedRoots
+          .filter((root) => isPathInside(resolved, root))
+          .sort((a, b) => b.length - a.length)[0] ||
+        check.matchingRoot ||
+        '';
+      const relativePath = sourceRootPath ? path.relative(path.resolve(sourceRootPath), resolved) : '';
       db.runInTransaction(() => {
         db.insertSoftDelete(entry);
         db.deleteFileByPath('source', resolved);
+        if (sha256) {
+          db.insertMirrorDeletion({
+            id: randomUUID(),
+            softDeleteId: entry.id,
+            sourcePath: resolved,
+            sourceRootPath,
+            relativePath,
+            sha256,
+            size,
+            createdAt: entry.deletedAt,
+          });
+        }
       });
       deleted.push(entry);
       completedBytes += size;
@@ -321,7 +343,47 @@ export async function softDeleteFiles({
   return { batchId, mode: selectedMode, deleted, errors, cancelled };
 }
 
-export async function restoreSoftDeleteEntry({ db, id, auditLogger = null }) {
+async function assertBackupQuarantineAccessible(quarantinePath, backupFolders = [], verb = 'accessing') {
+  const configuredRoots = (backupFolders || []).filter(Boolean);
+  let matchingRoot = configuredRoots
+    .filter((root) => isPathInside(quarantinePath, root))
+    .sort((a, b) => b.length - a.length)[0];
+
+  if (!matchingRoot && configuredRoots.length > 0) {
+    const realRoots = await resolveRealRoots(configuredRoots);
+    matchingRoot = realRoots
+      .filter((root) => root && isPathInside(quarantinePath, root))
+      .sort((a, b) => b.length - a.length)[0];
+  }
+
+  if (configuredRoots.length > 0 && !matchingRoot) {
+    throw createDomainError(
+      400,
+      `External backup drive is disconnected or not configured — reconnect your backup drive before ${verb} backup quarantine entries`,
+    );
+  }
+
+  if (matchingRoot) {
+    const rootOk = await pathExists(matchingRoot);
+    const qDirOk = rootOk && (await pathExists(path.join(matchingRoot, BACKUP_QUARANTINE_DIR_NAME)));
+    if (!rootOk || !qDirOk) {
+      throw createDomainError(
+        400,
+        `External backup drive is disconnected — reconnect your backup drive before ${verb} backup quarantine entries`,
+      );
+    }
+    return;
+  }
+
+  if (!(await pathExists(path.dirname(quarantinePath)))) {
+    throw createDomainError(
+      400,
+      `External backup drive is disconnected — reconnect your backup drive before ${verb} backup quarantine entries`,
+    );
+  }
+}
+
+export async function restoreSoftDeleteEntry({ db, id, backupFolders = [], auditLogger = null }) {
   if (activeEntryLocks.has(id)) {
     throw createDomainError(409, `Entry ${id} is currently being processed`);
   }
@@ -343,9 +405,36 @@ export async function restoreSoftDeleteEntry({ db, id, auditLogger = null }) {
       throw createDomainError(400, 'Recycle Bin entries must be restored from the Windows Recycle Bin');
     }
 
+    const entryScope = entry.scope === 'backup' ? 'backup' : 'source';
+    if (entryScope === 'backup') {
+      await assertBackupQuarantineAccessible(entry.quarantinePath, backupFolders, 'restoring');
+    }
+
+    let qInfo;
+    try {
+      qInfo = await lstat(entry.quarantinePath);
+    } catch {
+      throw createDomainError(
+        400,
+        entryScope === 'backup'
+          ? 'External backup drive is disconnected or quarantined file is missing — reconnect your backup drive and try again'
+          : 'Quarantined file is missing on disk and cannot be restored',
+      );
+    }
+    if (qInfo.isSymbolicLink() || !qInfo.isFile()) {
+      throw createDomainError(400, 'Quarantined path is a symbolic link or not a regular file — refusing to restore');
+    }
+
     const restoredPath = await safeMoveFile(entry.quarantinePath, entry.originalPath, entry.sha256);
     const restoredAt = new Date().toISOString();
-    db.markSoftDeleteRestored(id, restoredAt);
+    db.runInTransaction(() => {
+      db.markSoftDeleteRestored(id, restoredAt);
+      if (entryScope === 'backup') {
+        db.reopenMirrorDeletionByBackupSoftDeleteId(id, restoredAt);
+      } else {
+        db.cancelMirrorDeletionBySoftDeleteId(id, restoredAt);
+      }
+    });
 
     if (auditLogger) {
       await auditLogger.record({
@@ -360,6 +449,7 @@ export async function restoreSoftDeleteEntry({ db, id, auditLogger = null }) {
         reason: entry.reason,
         metadata: {
           entryId: id,
+          scope: entryScope,
           originalPath: entry.originalPath,
           collisionRenamed: restoredPath !== entry.originalPath,
         },
@@ -368,6 +458,7 @@ export async function restoreSoftDeleteEntry({ db, id, auditLogger = null }) {
 
     return {
       id,
+      scope: entryScope,
       originalPath: entry.originalPath,
       restoredPath,
       restoredAt,
@@ -396,7 +487,7 @@ export async function restoreSoftDeleteEntry({ db, id, auditLogger = null }) {
   }
 }
 
-export async function purgeSoftDeleteEntry({ db, id, auditLogger = null }) {
+export async function purgeSoftDeleteEntry({ db, id, backupFolders = [], auditLogger = null }) {
   if (activeEntryLocks.has(id)) {
     throw createDomainError(409, `Entry ${id} is currently being processed`);
   }
@@ -418,6 +509,10 @@ export async function purgeSoftDeleteEntry({ db, id, auditLogger = null }) {
       );
     }
 
+    if (entry.scope === 'backup') {
+      await assertBackupQuarantineAccessible(entry.quarantinePath, backupFolders, 'purging');
+    }
+
     if (await pathExists(entry.quarantinePath)) {
       await unlink(entry.quarantinePath);
     }
@@ -435,7 +530,11 @@ export async function purgeSoftDeleteEntry({ db, id, auditLogger = null }) {
         batchId: entry.batchId,
         mode: entry.mode,
         reason: entry.reason,
-        metadata: { entryId: id, originalPath: entry.originalPath },
+        metadata: {
+          entryId: id,
+          scope: entry.scope === 'backup' ? 'backup' : 'source',
+          originalPath: entry.originalPath,
+        },
       });
     }
 

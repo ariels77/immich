@@ -108,6 +108,8 @@ export const MIME_BY_EXTENSION = {
   '.webp': 'image/webp',
 };
 
+export const BACKUP_QUARANTINE_DIR_NAME = '.immich-companion-quarantine';
+
 export const SYSTEM_EXCLUDED_DIR_NAMES = new Set([
   '$recycle.bin',
   'system volume information',
@@ -119,6 +121,7 @@ export const SYSTEM_EXCLUDED_DIR_NAMES = new Set([
   '.git',
   'node_modules',
   '.immich-quarantine',
+  BACKUP_QUARANTINE_DIR_NAME,
 ]);
 
 export function getExtension(filePath) {

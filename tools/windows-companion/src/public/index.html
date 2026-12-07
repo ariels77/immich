@@ -318,13 +318,14 @@
           <div id="backup-status-banner"></div>
           <div class="kpi-grid" id="backup-kpis"></div>
 
-          <div class="subtabs" role="tablist" aria-label="Backup validation views">
-            <button type="button" class="subtab active" role="tab" aria-selected="true" data-backup-view="missing">Missing from Backup</button>
-            <button type="button" class="subtab" role="tab" aria-selected="false" data-backup-view="relocated">Backed Up (Different Path)</button>
-            <button type="button" class="subtab" role="tab" aria-selected="false" data-backup-view="backup-only">Backup-Only Extras</button>
+          <div class="subtabs" id="backup-subtabs-list" role="tablist" aria-label="Backup validation views">
+            <button type="button" class="subtab active" id="backup-subtab-missing" role="tab" aria-selected="true" aria-controls="backup-view-missing" tabindex="0" data-backup-view="missing">Missing from Backup</button>
+            <button type="button" class="subtab" id="backup-subtab-relocated" role="tab" aria-selected="false" aria-controls="backup-view-relocated" tabindex="-1" data-backup-view="relocated">Backed Up (Different Path)</button>
+            <button type="button" class="subtab" id="backup-subtab-backup-only" role="tab" aria-selected="false" aria-controls="backup-view-backup-only" tabindex="-1" data-backup-view="backup-only">Backup-Only Extras</button>
+            <button type="button" class="subtab" id="backup-subtab-mirror" role="tab" aria-selected="false" aria-controls="backup-view-mirror" tabindex="-1" data-backup-view="mirror">Mirror-Delete from PC <span class="badge" id="backup-mirror-badge">0</span></button>
           </div>
 
-          <div id="backup-view-missing" class="backup-view active">
+          <div id="backup-view-missing" class="backup-view active" role="tabpanel" aria-labelledby="backup-subtab-missing">
             <div class="card">
               <div class="card-header">
                 <div>
@@ -345,7 +346,7 @@
             </div>
           </div>
 
-          <div id="backup-view-relocated" class="backup-view">
+          <div id="backup-view-relocated" class="backup-view" role="tabpanel" aria-labelledby="backup-subtab-relocated">
             <div class="card">
               <div class="card-header">
                 <h2>Backed Up Under a Different Folder or Filename</h2>
@@ -358,12 +359,61 @@
             </div>
           </div>
 
-          <div id="backup-view-backup-only" class="backup-view">
+          <div id="backup-view-backup-only" class="backup-view" role="tabpanel" aria-labelledby="backup-subtab-backup-only">
             <div class="card">
               <div class="card-header">
                 <h2>Extra Files on Backup Drive (Not Currently on PC)</h2>
               </div>
               <div id="backup-only-summary"></div>
+            </div>
+          </div>
+
+          <div id="backup-view-mirror" class="backup-view" role="tabpanel" aria-labelledby="backup-subtab-mirror">
+            <div class="status-banner status-info">
+              <strong>Remembered Mirror-Delete from PC:</strong> Duplicates you soft-deleted on your PC are validated here against your external backup drive. Files move instantly into <code>.immich-companion-quarantine</code> on the <strong>same backup drive</strong> with 1-click Undo Batch, and the last remaining copy of any file on Backup is <strong>never</strong> deleted.
+            </div>
+
+            <div id="backup-mirror-banner" class="hidden"></div>
+
+            <div class="card mirror-action-bar">
+              <div>
+                <div id="backup-mirror-summary" class="summary-strip" role="status" aria-live="polite"></div>
+              </div>
+              <div class="inline-controls">
+                <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-mirror-dismiss-absent">Dismiss Already-Absent</button>
+                <button type="button" class="btn btn-danger" id="btn-apply-backup-mirror" disabled>Apply Mirror-Delete (0 Selected)</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>Ready to Mirror-Delete (Exact Path + SHA-256 Match)</h2>
+                  <p class="muted">Pre-checked because the exact relative path and SHA-256 match what you soft-deleted on PC, at least 1 copy still exists on PC, and at least 1 copy will remain on Backup.</p>
+                </div>
+              </div>
+              <div id="backup-mirror-exact-notice" class="summary-strip hidden"></div>
+              <div id="backup-mirror-exact-list"></div>
+              <div id="backup-mirror-exact-pagination" class="pagination-bar hidden">
+                <button type="button" class="btn btn-secondary" id="btn-backup-mirror-exact-load-more">Load More Exact Matches</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>Needs Manual Review (Relocated / Ambiguous / No PC Copy)</h2>
+                  <p class="muted">Unchecked by default. Inspect and choose at most one backup copy per deleted PC file, or dismiss items you want to leave untouched on Backup.</p>
+                </div>
+                <div class="inline-controls">
+                  <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-mirror-dismiss-all-manual">Dismiss All Manual Review</button>
+                </div>
+              </div>
+              <div id="backup-mirror-manual-notice" class="summary-strip hidden"></div>
+              <div id="backup-mirror-manual-list"></div>
+              <div id="backup-mirror-manual-pagination" class="pagination-bar hidden">
+                <button type="button" class="btn btn-secondary" id="btn-backup-mirror-manual-load-more">Load More Manual Review Items</button>
+              </div>
             </div>
           </div>
         </section>
@@ -372,7 +422,7 @@
           <header class="page-header">
             <div>
               <h1>Soft-Deleted Quarantine</h1>
-              <p class="muted">Moved out of your PC folders with original directory paths preserved. Restore any file or entire batch in one click, or permanently purge when ready.</p>
+              <p class="muted">Moved out of your PC or external backup folders with original paths preserved. Restore any file or entire batch in one click, or permanently purge when ready.</p>
               <p class="muted mono mt-sm" id="quarantine-dir-label"></p>
             </div>
             <div class="header-actions">
@@ -393,7 +443,7 @@
           <header class="page-header">
             <div>
               <h1>Image Change Audit Log</h1>
-              <p class="muted">Durable record of every soft-delete, restore, permanent purge, and backup copy performed on your media files.</p>
+              <p class="muted">Durable record of every soft-delete, backup mirror-delete, restore, permanent purge, and backup copy performed on your media files.</p>
               <p class="muted mono mt-sm" id="audit-log-path-label"></p>
             </div>
             <div class="header-actions">
@@ -411,6 +461,7 @@
             <select id="audit-action-filter" class="input input-sm" aria-label="Filter audit action">
               <option value="all">All Actions</option>
               <option value="soft_delete">Soft Delete</option>
+              <option value="backup_mirror_delete">Backup Mirror-Delete</option>
               <option value="restore">Restore</option>
               <option value="purge">Purge</option>
               <option value="backup_copy">Backup Copy</option>

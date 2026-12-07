@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -2045,3 +2045,438 @@ test('Stage 1 API enforces async 202 lifecycle, active cancel, all 409 locks, st
   }
 });
 
+test('Stage 2 API covers mirror-plan, mirror-delete, mirror-dismiss, 409 locks, stale planToken, backup restore without Immich rescan, disconnected purge 400, and audit filtering', async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-mirror-api-'));
+  const pcRoot = path.join(tempRoot, 'PC');
+  const backupRoot = path.join(tempRoot, 'Backup');
+  const quarantineDir = path.join(tempRoot, 'Quarantine');
+  const dataDir = path.join(tempRoot, 'data');
+
+  await mkdir(path.join(pcRoot, 'Keep'), { recursive: true });
+  await mkdir(path.join(pcRoot, 'Dup'), { recursive: true });
+  await mkdir(path.join(backupRoot, 'Keep'), { recursive: true });
+  await mkdir(path.join(backupRoot, 'Dup'), { recursive: true });
+  await mkdir(path.join(backupRoot, 'RelocA'), { recursive: true });
+  await mkdir(path.join(backupRoot, 'RelocB'), { recursive: true });
+  await mkdir(quarantineDir, { recursive: true });
+
+  const exactKeepPc = path.join(pcRoot, 'Keep', 'exact.jpg');
+  const exactDupPc = path.join(pcRoot, 'Dup', 'exact.jpg');
+  const exactKeepBak = path.join(backupRoot, 'Keep', 'exact.jpg');
+  const exactDupBak = path.join(backupRoot, 'Dup', 'exact.jpg');
+  await writeFile(exactKeepPc, 'api-exact-bytes');
+  await writeFile(exactDupPc, 'api-exact-bytes');
+  await writeFile(exactKeepBak, 'api-exact-bytes');
+  await writeFile(exactDupBak, 'api-exact-bytes');
+
+  const relocKeepPc = path.join(pcRoot, 'Keep', 'reloc.jpg');
+  const relocDupPc = path.join(pcRoot, 'Dup', 'reloc.jpg');
+  const relocBakA = path.join(backupRoot, 'RelocA', 'reloc_a.jpg');
+  const relocBakB = path.join(backupRoot, 'RelocB', 'reloc_b.jpg');
+  await writeFile(relocKeepPc, 'api-reloc-bytes');
+  await writeFile(relocDupPc, 'api-reloc-bytes');
+  await writeFile(relocBakA, 'api-reloc-bytes');
+  await writeFile(relocBakB, 'api-reloc-bytes');
+
+  const absentKeepPc = path.join(pcRoot, 'Keep', 'absent.jpg');
+  const absentDupPc = path.join(pcRoot, 'Dup', 'absent.jpg');
+  await writeFile(absentKeepPc, 'api-absent-bytes');
+  await writeFile(absentDupPc, 'api-absent-bytes');
+
+  let immichScanCalls = 0;
+  const mockFetch = async (url, options) => {
+    const u = String(url);
+    if (u.endsWith('/api/server/version')) {
+      return new Response(JSON.stringify({ major: 1, minor: 120, patch: 0 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (u.endsWith('/api/libraries')) {
+      return new Response(JSON.stringify([{ id: 'lib-1', name: 'Main', assetCount: 100, importPaths: ['/mnt'] }]), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (u.endsWith('/api/libraries/lib-1/scan') && options?.method === 'POST') {
+      immichScanCalls += 1;
+      return new Response(null, { status: 204 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const app = createCompanionApp({ dataDir, fetchImpl: mockFetch });
+  const { port } = await app.start(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [pcRoot],
+        preferredFolders: [path.join(pcRoot, 'Keep')],
+        backupFolders: [backupRoot],
+        quarantineDir,
+        softDeleteMode: 'quarantine',
+        immichUrl: 'http://127.0.0.1:2283',
+        immichApiKey: 'test-key',
+        autoScanImmichAfterDelete: true,
+      }),
+    });
+
+    const scanRes = await fetch(`${base}/api/scan?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'all' }),
+    });
+    assert.equal(scanRes.status, 200);
+
+    const pcSoftDelRes = await fetch(`${base}/api/soft-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: [exactDupPc, relocDupPc, absentDupPc], reason: 'duplicate' }),
+    });
+    assert.equal(pcSoftDelRes.status, 200);
+    assert.equal(immichScanCalls, 1);
+
+    const badges = await (await fetch(`${base}/api/badges`)).json();
+    assert.equal(badges.pendingMirrorCount, 2);
+    const overview = await (await fetch(`${base}/api/overview`)).json();
+    assert.equal(overview.pendingMirrorCount, 2);
+
+    for (const ep of ['/api/backup/mirror-plan', '/api/backup/mirror-delete', '/api/backup/mirror-dismiss']) {
+      const badJson = await fetch(`${base}${ep}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '[]',
+      });
+      assert.equal(badJson.status, 400);
+    }
+
+    const clampedLow = await (
+      await fetch(`${base}/api/backup/mirror-plan?limit=0&exactOffset=-5&manualOffset=bogus`)
+    ).json();
+    assert.equal(clampedLow.summary.limit, 1);
+    assert.equal(clampedLow.summary.exactOffset, 0);
+    assert.equal(clampedLow.summary.manualOffset, 0);
+    const clampedHigh = await (await fetch(`${base}/api/backup/mirror-plan?limit=9999`)).json();
+    assert.equal(clampedHigh.summary.limit, 500);
+
+    const report = await (await fetch(`${base}/api/backup/mirror-plan?limit=50`)).json();
+    assert.equal(report.summary.exactMatchCount, 1);
+    assert.equal(report.summary.manualReviewCount, 1);
+    assert.equal(report.summary.alreadyAbsentCount, 1);
+    assert.equal(report.summary.hasIndexedBackup, true);
+
+    const relocIntentId = report.needsManualReview[0].intentId;
+    const planRes = await fetch(`${base}/api/backup/mirror-plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        includeAllExact: true,
+        selections: [{ intentId: relocIntentId, backupPath: relocBakB }],
+      }),
+    });
+    assert.equal(planRes.status, 200);
+    const plan = await planRes.json();
+    assert.equal(plan.items, undefined);
+    assert.equal(plan.fileCount, 2);
+    assert.equal(plan.exactCount, 1);
+    assert.equal(plan.manualCount, 1);
+    assert.ok(plan.planToken);
+
+    const staleTokenRes = await fetch(`${base}/api/backup/mirror-delete?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        includeAllExact: true,
+        selections: [{ intentId: relocIntentId, backupPath: relocBakB }],
+        expectedPlanToken: 'stale-token-mismatch',
+      }),
+    });
+    assert.equal(staleTokenRes.status, 409);
+
+    const emptyDeleteRes = await fetch(`${base}/api/backup/mirror-delete?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ includeAllExact: false, selections: [] }),
+    });
+    assert.equal(emptyDeleteRes.status, 200);
+    assert.equal((await emptyDeleteRes.json()).started, false);
+
+    const execRes = await fetch(`${base}/api/backup/mirror-delete?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        includeAllExact: true,
+        selections: [{ intentId: relocIntentId, backupPath: relocBakB }],
+        expectedPlanToken: plan.planToken,
+      }),
+    });
+    assert.equal(execRes.status, 200);
+    const execData = await execRes.json();
+    assert.equal(execData.started, true);
+    assert.equal(execData.scope, 'backup');
+    assert.equal(execData.deletedCount, 2);
+    assert.equal(execData.immichScanTriggered, false);
+    assert.equal(immichScanCalls, 1);
+
+    const auditFiltered = await (await fetch(`${base}/api/audit-logs?action=backup_mirror_delete`)).json();
+    assert.equal(auditFiltered.totalCount, 2);
+    assert.equal(auditFiltered.summary.backupMirrorDeleteCount, 2);
+
+    const quarantine = await (await fetch(`${base}/api/quarantine`)).json();
+    const backupEntries = quarantine.entries.filter((e) => e.scope === 'backup');
+    assert.equal(backupEntries.length, 2);
+    assert.equal(backupEntries[0].backupAvailable, true);
+    const backupBatchId = backupEntries[0].batchId;
+
+    const previewRes = await fetch(
+      `${base}/api/preview?path=${encodeURIComponent(backupEntries[0].quarantinePath)}`,
+    );
+    assert.equal(previewRes.status, 200);
+
+    const singleRestoreRes = await fetch(
+      `${base}/api/quarantine/${encodeURIComponent(backupEntries[0].id)}/restore`,
+      { method: 'POST' },
+    );
+    assert.equal(singleRestoreRes.status, 200);
+    const singleRestoreData = await singleRestoreRes.json();
+    assert.equal(singleRestoreData.scope, 'backup');
+    assert.equal(singleRestoreData.immichScanTriggered, false);
+    assert.equal(immichScanCalls, 1);
+
+    const restoreBatchRes = await fetch(`${base}/api/quarantine/restore-batch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ batchId: backupBatchId }),
+    });
+    assert.equal(restoreBatchRes.status, 200);
+    const restoreBatchData = await restoreBatchRes.json();
+    assert.equal(restoreBatchData.restored.length, 1);
+    assert.equal(restoreBatchData.immichScanTriggered, false);
+    assert.equal(immichScanCalls, 1);
+
+    const reopenedReport = await (await fetch(`${base}/api/backup/mirror-plan`)).json();
+    assert.equal(reopenedReport.summary.exactMatchCount, 1);
+    assert.equal(reopenedReport.summary.manualReviewCount, 1);
+
+    const dismissRes = await fetch(`${base}/api/backup/mirror-dismiss`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dismissAllManual: true, dismissAllAbsent: true }),
+    });
+    assert.equal(dismissRes.status, 200);
+    assert.equal((await dismissRes.json()).dismissedCount, 2);
+
+    const afterDismiss = await (await fetch(`${base}/api/backup/mirror-plan`)).json();
+    assert.equal(afterDismiss.summary.exactMatchCount, 1);
+    assert.equal(afterDismiss.summary.manualReviewCount, 0);
+    assert.equal(afterDismiss.summary.alreadyAbsentCount, 0);
+
+    const reExecRes = await fetch(`${base}/api/backup/mirror-delete?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ includeAllExact: true }),
+    });
+    assert.equal(reExecRes.status, 200);
+    const qAfter = await (await fetch(`${base}/api/quarantine`)).json();
+    const bakEntry = qAfter.entries.find((e) => e.scope === 'backup');
+    assert.ok(bakEntry);
+
+    const backupUnpluggedPath = path.join(tempRoot, 'BackupPhysicallyUnplugged');
+    await rename(backupRoot, backupUnpluggedPath);
+    try {
+      const qUnplugged = await (await fetch(`${base}/api/quarantine`)).json();
+      const bakEntryUnplugged = qUnplugged.entries.find((e) => e.id === bakEntry.id);
+      assert.equal(bakEntryUnplugged.backupAvailable, false);
+
+      const unpluggedRestore = await fetch(
+        `${base}/api/quarantine/${encodeURIComponent(bakEntry.id)}/restore`,
+        { method: 'POST' },
+      );
+      assert.equal(unpluggedRestore.status, 400);
+
+      const unpluggedPurge = await fetch(`${base}/api/quarantine/${encodeURIComponent(bakEntry.id)}`, {
+        method: 'DELETE',
+      });
+      assert.equal(unpluggedPurge.status, 400);
+
+      const purgeAllMixed = await fetch(`${base}/api/quarantine/purge-all`, { method: 'POST' });
+      assert.equal(purgeAllMixed.status, 200);
+      const purgeAllData = await purgeAllMixed.json();
+      assert.ok(purgeAllData.purgedCount >= 1);
+      assert.equal(purgeAllData.errors.length, 1);
+      assert.equal(purgeAllData.errors[0].id, bakEntry.id);
+    } finally {
+      await rename(backupUnpluggedPath, backupRoot);
+    }
+
+    const qStillHasBak = await (await fetch(`${base}/api/quarantine`)).json();
+    assert.ok(qStillHasBak.entries.some((e) => e.id === bakEntry.id));
+
+    const bulkCount = 200;
+    const bulkPcPaths = [];
+    const copyPaths = [];
+    for (let i = 0; i < bulkCount; i += 1) {
+      const payload = `bulk-mirror-file-${i}-${'x'.repeat(2048)}`;
+      const kp = path.join(pcRoot, 'Keep', `bm_${i}.jpg`);
+      const dp = path.join(pcRoot, 'Dup', `bm_${i}.jpg`);
+      await writeFile(kp, payload);
+      await writeFile(dp, payload);
+      await writeFile(path.join(backupRoot, 'Keep', `bm_${i}.jpg`), payload);
+      await writeFile(path.join(backupRoot, 'Dup', `bm_${i}.jpg`), payload);
+      bulkPcPaths.push(dp);
+      if (i < 40) {
+        const missingSrc = path.join(pcRoot, 'Keep', `copy_only_${i}.jpg`);
+        await writeFile(missingSrc, `copy-only-payload-${i}-${'y'.repeat(16384)}`);
+        copyPaths.push(missingSrc);
+      }
+    }
+    await fetch(`${base}/api/scan?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'all' }),
+    });
+    await fetch(`${base}/api/soft-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: bulkPcPaths, reason: 'duplicate' }),
+    });
+
+    const page1 = await (await fetch(`${base}/api/backup/mirror-plan?limit=50&exactOffset=0`)).json();
+    assert.equal(page1.exactMatches.length, 50);
+    assert.equal(page1.summary.hasMoreExact, true);
+    const page2 = await (await fetch(`${base}/api/backup/mirror-plan?limit=50&exactOffset=50`)).json();
+    assert.equal(page2.exactMatches.length, 50);
+    assert.notEqual(page1.exactMatches[0].intentId, page2.exactMatches[0].intentId);
+
+    const backupScanStart = await fetch(`${base}/api/scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'backup' }),
+    });
+    assert.equal(backupScanStart.status, 202);
+    const [mirrorDuringScan, restoreOneDuringScan, restoreBatchDuringScan] = await Promise.all([
+      fetch(`${base}/api/backup/mirror-delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ includeAllExact: true }),
+      }),
+      fetch(`${base}/api/quarantine/${encodeURIComponent(bakEntry.id)}/restore`, { method: 'POST' }),
+      fetch(`${base}/api/quarantine/restore-batch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ batchId: bakEntry.batchId }),
+      }),
+    ]);
+    assert.equal(mirrorDuringScan.status, 409);
+    assert.equal(restoreOneDuringScan.status, 409);
+    assert.equal(restoreBatchDuringScan.status, 409);
+    for (let i = 0; i < 100; i += 1) {
+      const st = await (await fetch(`${base}/api/scan/status`)).json();
+      if (!st.activeScan?.running) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+
+    const copyStart = await fetch(`${base}/api/backup/copy-missing`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: copyPaths, async: true }),
+    });
+    assert.equal(copyStart.status, 202);
+    const [mirrorDuringCopy, restoreOneDuringCopy, restoreBatchDuringCopy] = await Promise.all([
+      fetch(`${base}/api/backup/mirror-delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ includeAllExact: true }),
+      }),
+      fetch(`${base}/api/quarantine/${encodeURIComponent(bakEntry.id)}/restore`, { method: 'POST' }),
+      fetch(`${base}/api/quarantine/restore-batch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ batchId: bakEntry.batchId }),
+      }),
+    ]);
+    assert.equal(mirrorDuringCopy.status, 409);
+    assert.equal(restoreOneDuringCopy.status, 409);
+    assert.equal(restoreBatchDuringCopy.status, 409);
+    await fetch(`${base}/api/backup/copy-cancel`, { method: 'POST' });
+    for (let i = 0; i < 100; i += 1) {
+      const st = await (await fetch(`${base}/api/backup/copy-status`)).json();
+      if (!st.activeCopyJob?.running) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+
+    const asyncStart = await fetch(`${base}/api/backup/mirror-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ includeAllExact: true }),
+    });
+    assert.equal(asyncStart.status, 202);
+    const asyncBody = await asyncStart.json();
+    assert.equal(asyncBody.activeDeleteJob.scope, 'backup');
+
+    const [lockScan, lockCopy, lockDismiss, lockMirror] = await Promise.all([
+      fetch(`${base}/api/scan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'backup' }),
+      }),
+      fetch(`${base}/api/backup/copy-missing`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths: [exactKeepPc] }),
+      }),
+      fetch(`${base}/api/backup/mirror-dismiss`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dismissAllManual: true }),
+      }),
+      fetch(`${base}/api/backup/mirror-delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ includeAllExact: true }),
+      }),
+    ]);
+    assert.equal(lockScan.status, 409);
+    assert.equal(lockCopy.status, 409);
+    assert.equal(lockDismiss.status, 409);
+    assert.equal(lockMirror.status, 409);
+
+    const cancelMirror = await fetch(`${base}/api/soft-delete/cancel`, { method: 'POST' });
+    assert.equal(cancelMirror.status, 200);
+    const cancelData = await cancelMirror.json();
+    assert.equal(cancelData.cancelled, true);
+
+    let finalJob = null;
+    for (let i = 0; i < 100; i += 1) {
+      const st = await (await fetch(`${base}/api/soft-delete/status`)).json();
+      if (!st.activeDeleteJob?.running) {
+        finalJob = st.activeDeleteJob;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(finalJob);
+    assert.equal(finalJob.running, false);
+    assert.equal(finalJob.result.cancelled, true);
+    assert.ok(finalJob.result.deletedCount < bulkCount);
+
+    const startBeforeClose = await fetch(`${base}/api/backup/mirror-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ includeAllExact: true }),
+    });
+    assert.equal(startBeforeClose.status, 202);
+    await app.close();
+  } finally {
+    await app.close().catch(() => {});
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});

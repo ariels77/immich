@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -1139,3 +1139,485 @@ test(
     }
   },
 );
+
+test(
+  'Stage 2 E2E browser: Remembered Mirror-Delete from PC, Needs Manual Review, same-drive quarantine, Backup Drive badge, Undo Batch, Dismiss, and Audit filter',
+  { skip: !findBrowserBinary() },
+  async () => {
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-e2e-mirror-'));
+    const pcRoot = path.join(tempRoot, 'PC');
+    const backupRoot = path.join(tempRoot, 'Backup');
+    const quarantineDir = path.join(tempRoot, 'PCQuarantine');
+    const dataDir = path.join(tempRoot, 'data');
+
+    await mkdir(path.join(pcRoot, 'Keep'), { recursive: true });
+    await mkdir(path.join(pcRoot, 'Dup'), { recursive: true });
+    await mkdir(path.join(backupRoot, 'Keep'), { recursive: true });
+    await mkdir(path.join(backupRoot, 'Dup'), { recursive: true });
+    await mkdir(path.join(backupRoot, 'RelocA'), { recursive: true });
+    await mkdir(path.join(backupRoot, 'RelocB'), { recursive: true });
+    await mkdir(quarantineDir, { recursive: true });
+
+    const exactBytes = Buffer.concat([VALID_PNG_1X1, Buffer.from('stage2-mirror-exact')]);
+    const relocBytes = Buffer.concat([VALID_PNG_1X1, Buffer.from('stage2-mirror-reloc')]);
+    const onlyBytes = Buffer.concat([VALID_PNG_1X1, Buffer.from('stage2-mirror-only')]);
+
+    const exactKeepPc = path.join(pcRoot, 'Keep', 'exact.png');
+    const exactDupPc = path.join(pcRoot, 'Dup', 'exact.png');
+    const exactKeepBak = path.join(backupRoot, 'Keep', 'exact.png');
+    const exactDupBak = path.join(backupRoot, 'Dup', 'exact.png');
+    await writeFile(exactKeepPc, exactBytes);
+    await writeFile(exactDupPc, exactBytes);
+    await writeFile(exactKeepBak, exactBytes);
+    await writeFile(exactDupBak, exactBytes);
+
+    const relocKeepPc = path.join(pcRoot, 'Keep', 'reloc.png');
+    const relocDupPc = path.join(pcRoot, 'Dup', 'reloc.png');
+    const relocBakA = path.join(backupRoot, 'RelocA', 'reloc_a.png');
+    const relocBakB = path.join(backupRoot, 'RelocB', 'reloc_b.png');
+    await writeFile(relocKeepPc, relocBytes);
+    await writeFile(relocDupPc, relocBytes);
+    await writeFile(relocBakA, relocBytes);
+    await writeFile(relocBakB, relocBytes);
+
+    const onlyKeepPc = path.join(pcRoot, 'Keep', 'only.png');
+    const onlyDupPc = path.join(pcRoot, 'Dup', 'only.png');
+    const onlyBak = path.join(backupRoot, 'Dup', 'only.png');
+    await writeFile(onlyKeepPc, onlyBytes);
+    await writeFile(onlyDupPc, onlyBytes);
+    await writeFile(onlyBak, onlyBytes);
+
+    const app = createCompanionApp({ dataDir });
+    const { port } = await app.start(0, '127.0.0.1');
+    const baseUrl = `http://127.0.0.1:${port}`;
+    let page = null;
+
+    try {
+      await fetch(`${baseUrl}/api/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sourceFolders: [pcRoot],
+          preferredFolders: [path.join(pcRoot, 'Keep')],
+          backupFolders: [backupRoot],
+          quarantineDir,
+          softDeleteMode: 'quarantine',
+        }),
+      });
+      await fetch(`${baseUrl}/api/scan?wait=true`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'all' }),
+      });
+      await fetch(`${baseUrl}/api/soft-delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths: [exactDupPc, relocDupPc, onlyDupPc], reason: 'duplicate' }),
+      });
+
+      page = await launchBrowserPage(baseUrl);
+      await page.waitFor("document.querySelector('#kpi-pc-media')?.innerText.trim() === '3'", 10_000);
+
+      await page.click('.nav-item[data-tab="backup"]');
+      await page.waitFor("document.querySelector('#backup-mirror-badge')?.innerText.trim() === '2'", 10_000);
+
+      await page.evaluate(`(() => {
+        const firstTab = document.querySelector('#backup-subtab-missing');
+        firstTab.focus();
+        firstTab.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+      })()`);
+      await page.waitFor("document.querySelector('#backup-view-mirror').classList.contains('active')", 10_000);
+
+      const summaryText = await page.evaluate("document.querySelector('#backup-mirror-summary').textContent");
+      assert.match(summaryText, /1 exact match/i);
+      assert.match(summaryText, /1 needing manual review/i);
+      assert.match(summaryText, /1 protected/i);
+
+      assert.equal(await page.evaluate("document.querySelectorAll('.mirror-exact-cb:checked').length"), 1);
+      assert.equal(await page.evaluate("document.querySelectorAll('.mirror-manual-cb:checked').length"), 0);
+      assert.match(
+        await page.evaluate("document.querySelector('#btn-apply-backup-mirror').textContent"),
+        /1 Selected/,
+      );
+
+      await page.evaluate(`(() => {
+        const cbs = [...document.querySelectorAll('.mirror-manual-cb')];
+        const target = cbs.find((el) => el.dataset.backupPath.endsWith('reloc_b.png'));
+        target.click();
+      })()`);
+      await page.waitFor(
+        "document.querySelector('#btn-apply-backup-mirror').textContent.includes('2 Selected')",
+        10_000,
+      );
+
+      await page.click('#btn-apply-backup-mirror');
+      await page.waitFor("!document.querySelector('#confirm-modal').classList.contains('hidden')", 10_000);
+      const modalText = await page.evaluate("document.querySelector('#confirm-modal-message').textContent");
+      assert.match(modalText, /2 file\(s\)/);
+      assert.match(modalText, /\.immich-companion-quarantine/);
+
+      await page.click('#confirm-modal-ok');
+      await page.waitFor(
+        "document.querySelector('#backup-mirror-badge').innerText.trim() === '0' && document.querySelector('#toast-container').innerText.includes('.immich-companion-quarantine')",
+        10_000,
+      );
+
+      assert.equal(await fileExists(exactDupBak), false);
+      assert.equal(await fileExists(relocBakB), false);
+      assert.equal(await fileExists(exactKeepBak), true);
+      assert.equal(await fileExists(relocBakA), true);
+      assert.equal(await fileExists(onlyBak), true);
+      assert.equal(await fileExists(path.join(backupRoot, '.immich-companion-quarantine')), true);
+
+      await page.click('.nav-item[data-tab="quarantine"]');
+      await page.waitFor(
+        "document.querySelector('#quarantine-list').textContent.includes('Backup Drive') && document.querySelector('#quarantine-list').textContent.includes('Undo Backup Batch')",
+        10_000,
+      );
+
+      await page.evaluate(`(() => {
+        const btns = [...document.querySelectorAll('.btn-restore-batch')];
+        const backupBtn = btns.find((b) => b.textContent.includes('Undo Backup Batch'));
+        backupBtn.click();
+      })()`);
+      await page.waitFor(
+        "!document.querySelector('#quarantine-list').textContent.includes('Backup Drive')",
+        10_000,
+      );
+
+      assert.equal(await fileExists(exactDupBak), true);
+      assert.equal(await fileExists(relocBakB), true);
+
+      await page.click('.nav-item[data-tab="backup"]');
+      await page.waitFor("document.querySelector('#backup-mirror-badge').innerText.trim() === '2'", 10_000);
+      await page.click('#backup-subtab-mirror');
+      await page.waitFor("document.querySelectorAll('.mirror-manual-card').length === 1", 10_000);
+
+      await page.click('.mirror-manual-card .btn-mirror-dismiss');
+      await page.waitFor(
+        "document.querySelectorAll('.mirror-manual-card').length === 0 && document.querySelector('#backup-mirror-badge').innerText.trim() === '1'",
+        10_000,
+      );
+      assert.equal(await fileExists(relocBakB), true);
+
+      await page.click('.nav-item[data-tab="audit"]');
+      await page.waitFor("document.querySelector('#audit-action-filter') !== null", 10_000);
+      await page.evaluate(`(() => {
+        const sel = document.querySelector('#audit-action-filter');
+        sel.value = 'backup_mirror_delete';
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      await page.waitFor(
+        "document.querySelector('#audit-summary-bar').textContent.includes('Showing 2 of 2')",
+        10_000,
+      );
+
+      assert.deepEqual(page.getDialogs(), []);
+      assert.deepEqual(page.getErrors(), []);
+    } finally {
+      if (page) {
+        await page.close();
+      }
+      await app.close();
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'Stage 2 E2E browser guardrails: unscanned backup, selection preservation on dismiss, manual-review last-copy & duplicate candidate blocks, Select All sync, toast Undo Batch, dismiss-all/absent, disconnected drive UI, Purge All breakdown, and pagination',
+  { skip: !findBrowserBinary() },
+  async () => {
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-e2e-mirror-guard-'));
+    const pcRoot = path.join(tempRoot, 'PC');
+    const backupRoot = path.join(tempRoot, 'Backup');
+    const backupUnplugged = path.join(tempRoot, 'BackupUnplugged');
+    const quarantineDir = path.join(tempRoot, 'PCQuarantine');
+    const dataDir = path.join(tempRoot, 'data');
+
+    await mkdir(path.join(pcRoot, 'Keep'), { recursive: true });
+    await mkdir(path.join(pcRoot, 'Dup1'), { recursive: true });
+    await mkdir(path.join(pcRoot, 'Dup2'), { recursive: true });
+    await mkdir(path.join(backupRoot, 'Keep'), { recursive: true });
+    await mkdir(path.join(backupRoot, 'Dup1'), { recursive: true });
+    await mkdir(path.join(backupRoot, 'Dup2'), { recursive: true });
+    await mkdir(path.join(backupRoot, 'RelocA'), { recursive: true });
+    await mkdir(path.join(backupRoot, 'RelocB'), { recursive: true });
+    await mkdir(quarantineDir, { recursive: true });
+
+    const ex1 = Buffer.concat([VALID_PNG_1X1, Buffer.from('guard-exact-1')]);
+    const ex2 = Buffer.concat([VALID_PNG_1X1, Buffer.from('guard-exact-2')]);
+    const sharedManual = Buffer.concat([VALID_PNG_1X1, Buffer.from('guard-shared-manual')]);
+    const absBytes = Buffer.concat([VALID_PNG_1X1, Buffer.from('guard-absent')]);
+
+    const ex1Pc = path.join(pcRoot, 'Dup1', 'ex1.png');
+    const ex2Pc = path.join(pcRoot, 'Dup1', 'ex2.png');
+    const man1Pc = path.join(pcRoot, 'Dup1', 'man.png');
+    const man2Pc = path.join(pcRoot, 'Dup2', 'man.png');
+    const absPc = path.join(pcRoot, 'Dup1', 'abs.png');
+
+    await writeFile(path.join(pcRoot, 'Keep', 'ex1.png'), ex1);
+    await writeFile(ex1Pc, ex1);
+    await writeFile(path.join(pcRoot, 'Keep', 'ex2.png'), ex2);
+    await writeFile(ex2Pc, ex2);
+    await writeFile(path.join(pcRoot, 'Keep', 'man.png'), sharedManual);
+    await writeFile(man1Pc, sharedManual);
+    await writeFile(man2Pc, sharedManual);
+    await writeFile(path.join(pcRoot, 'Keep', 'abs.png'), absBytes);
+    await writeFile(absPc, absBytes);
+
+    const ex1BakDup = path.join(backupRoot, 'Dup1', 'ex1.png');
+    const ex2BakDup = path.join(backupRoot, 'Dup1', 'ex2.png');
+    await writeFile(path.join(backupRoot, 'Keep', 'ex1.png'), ex1);
+    await writeFile(ex1BakDup, ex1);
+    await writeFile(path.join(backupRoot, 'Keep', 'ex2.png'), ex2);
+    await writeFile(ex2BakDup, ex2);
+    await writeFile(path.join(backupRoot, 'RelocA', 'm_a.png'), sharedManual);
+    await writeFile(path.join(backupRoot, 'RelocB', 'm_b.png'), sharedManual);
+
+    const app = createCompanionApp({ dataDir });
+    const { port } = await app.start(0, '127.0.0.1');
+    const baseUrl = `http://127.0.0.1:${port}`;
+    let page = null;
+
+    try {
+      await fetch(`${baseUrl}/api/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sourceFolders: [pcRoot],
+          preferredFolders: [path.join(pcRoot, 'Keep')],
+          backupFolders: [backupRoot],
+          quarantineDir,
+          softDeleteMode: 'quarantine',
+        }),
+      });
+      await fetch(`${baseUrl}/api/scan?wait=true`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'source' }),
+      });
+      await fetch(`${baseUrl}/api/soft-delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths: [ex1Pc, ex2Pc, man1Pc, man2Pc, absPc], reason: 'duplicate' }),
+      });
+
+      page = await launchBrowserPage(baseUrl);
+      await page.waitFor("document.querySelector('#kpi-pc-media')?.innerText.trim() === '4'", 10_000);
+      await page.click('.nav-item[data-tab="backup"]');
+      await page.click('#backup-subtab-mirror');
+      await page.waitFor(
+        "document.querySelector('#backup-mirror-banner').textContent.includes('not scanned yet')",
+        10_000,
+      );
+      assert.equal(
+        await page.evaluate("document.querySelector('#btn-mirror-dismiss-absent').classList.contains('hidden')"),
+        true,
+      );
+
+      await fetch(`${baseUrl}/api/scan?wait=true`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'backup' }),
+      });
+      await page.click('.nav-item[data-tab="overview"]');
+      await page.click('.nav-item[data-tab="backup"]');
+      await page.click('#backup-subtab-mirror');
+      await page.waitFor(
+        "document.querySelectorAll('.mirror-exact-cb').length === 2 && document.querySelectorAll('.mirror-manual-card').length === 2",
+        10_000,
+      );
+      assert.equal(
+        await page.evaluate("document.querySelector('#btn-mirror-dismiss-absent').classList.contains('hidden')"),
+        false,
+      );
+
+      await page.evaluate(`(() => {
+        const cards = [...document.querySelectorAll('.mirror-manual-card')];
+        const c1a = [...cards[0].querySelectorAll('.mirror-manual-cb')].find((el) => el.dataset.backupPath.endsWith('m_a.png'));
+        const c1b = [...cards[0].querySelectorAll('.mirror-manual-cb')].find((el) => el.dataset.backupPath.endsWith('m_b.png'));
+        c1a.click();
+        c1b.click();
+      })()`);
+      assert.equal(await page.evaluate("document.querySelectorAll('.mirror-manual-cb:checked').length"), 1);
+
+      await page.evaluate(`(() => {
+        const cards = [...document.querySelectorAll('.mirror-manual-card')];
+        const c2b = [...cards[1].querySelectorAll('.mirror-manual-cb')].find((el) => el.dataset.backupPath.endsWith('m_b.png'));
+        c2b.click();
+      })()`);
+      await page.waitFor(
+        "document.querySelector('#toast-container').innerText.includes('already selected under another item')",
+        10_000,
+      );
+
+      await page.evaluate(`(() => {
+        const cards = [...document.querySelectorAll('.mirror-manual-card')];
+        const c2a = [...cards[1].querySelectorAll('.mirror-manual-cb')].find((el) => el.dataset.backupPath.endsWith('m_a.png'));
+        c2a.click();
+      })()`);
+      await page.waitFor(
+        "document.querySelector('#toast-container').innerText.includes('At least 1 copy must remain')",
+        10_000,
+      );
+
+      await page.evaluate(`(() => {
+        const ex1Cb = [...document.querySelectorAll('.mirror-exact-cb')].find((el) => el.dataset.backupPath.endsWith('ex1.png'));
+        ex1Cb.click();
+      })()`);
+      await page.waitFor(
+        "document.querySelectorAll('.mirror-exact-cb:checked').length === 1 && document.querySelector('#mirror-exact-select-all').indeterminate === true",
+        10_000,
+      );
+
+      await page.click('#btn-mirror-dismiss-absent');
+      await page.waitFor(
+        "document.querySelector('#btn-mirror-dismiss-absent').classList.contains('hidden')",
+        10_000,
+      );
+      assert.equal(
+        await page.evaluate(
+          "[...document.querySelectorAll('.mirror-exact-cb')].find((el) => el.dataset.backupPath.endsWith('ex1.png')).checked",
+        ),
+        false,
+      );
+      assert.equal(await page.evaluate("document.querySelectorAll('.mirror-manual-cb:checked').length"), 1);
+
+      await page.evaluate(`(() => {
+        const firstManualDismiss = document.querySelector('#backup-mirror-manual-list .btn-mirror-dismiss');
+        firstManualDismiss.focus();
+        firstManualDismiss.click();
+      })()`);
+      await page.waitFor("document.querySelectorAll('.mirror-manual-card').length === 1", 10_000);
+      assert.equal(
+        await page.evaluate(
+          "Boolean(document.activeElement && document.activeElement.classList.contains('btn-mirror-dismiss') && !document.activeElement.disabled && document.getElementById('backup-mirror-manual-list').contains(document.activeElement))",
+        ),
+        true,
+      );
+
+      await page.click('#btn-mirror-dismiss-all-manual');
+      await page.waitFor("!document.querySelector('#confirm-modal').classList.contains('hidden')", 10_000);
+      await page.click('#confirm-modal-ok');
+      await page.waitFor("document.querySelectorAll('.mirror-manual-card').length === 0", 10_000);
+      assert.equal(
+        await page.evaluate(
+          "[...document.querySelectorAll('.mirror-exact-cb')].find((el) => el.dataset.backupPath.endsWith('ex1.png')).checked",
+        ),
+        false,
+      );
+
+      await page.click('#mirror-exact-select-all');
+      await page.waitFor("document.querySelectorAll('.mirror-exact-cb:checked').length === 2", 10_000);
+      await page.click('#mirror-exact-select-all');
+      await page.waitFor("document.querySelectorAll('.mirror-exact-cb:checked').length === 0", 10_000);
+      await page.evaluate(`(() => {
+        const ex2Cb = [...document.querySelectorAll('.mirror-exact-cb')].find((el) => el.dataset.backupPath.endsWith('ex2.png'));
+        ex2Cb.click();
+      })()`);
+      await page.click('#btn-apply-backup-mirror');
+      await page.waitFor("!document.querySelector('#confirm-modal').classList.contains('hidden')", 10_000);
+      const exactOnlyModal = await page.evaluate("document.querySelector('#confirm-modal-message').textContent");
+      assert.match(exactOnlyModal, /1 exact, 0 manual review/);
+      await page.click('#confirm-modal-ok');
+      await page.waitFor(
+        "document.querySelector('#backup-mirror-badge').innerText.trim() === '1' && document.querySelector('#toast-container .toast-action-btn') !== null",
+        10_000,
+      );
+      assert.equal(await fileExists(ex2BakDup), false);
+
+      await page.evaluate(`(() => {
+        const btns = [...document.querySelectorAll('#toast-container .toast-action-btn')];
+        btns[btns.length - 1].click();
+      })()`);
+      await page.waitFor("document.querySelector('#backup-mirror-badge').innerText.trim() === '2'", 10_000);
+      assert.equal(await fileExists(ex2BakDup), true);
+
+      await page.evaluate(`(() => {
+        const ex2Cb = [...document.querySelectorAll('.mirror-exact-cb')].find((el) => el.dataset.backupPath.endsWith('ex2.png'));
+        ex2Cb.click();
+      })()`);
+      await page.click('#btn-apply-backup-mirror');
+      await page.waitFor("!document.querySelector('#confirm-modal').classList.contains('hidden')", 10_000);
+      await page.click('#confirm-modal-ok');
+      await page.waitFor("document.querySelector('#backup-mirror-badge').innerText.trim() === '1'", 10_000);
+
+      await page.click('.nav-item[data-tab="quarantine"]');
+      await page.waitFor("document.querySelector('#quarantine-dir-label').textContent.includes('.immich-companion-quarantine')", 10_000);
+      await page.click('#btn-purge-all');
+      await page.waitFor("!document.querySelector('#confirm-modal').classList.contains('hidden')", 10_000);
+      const purgeAllDetail = await page.evaluate("document.querySelector('#confirm-modal-detail').textContent");
+      assert.match(purgeAllDetail, /PC Quarantine/);
+      assert.match(purgeAllDetail, /External Backup Drive/);
+      await page.click('#confirm-modal-cancel');
+      await page.waitFor("document.querySelector('#confirm-modal').classList.contains('hidden')", 10_000);
+
+      await rename(backupRoot, backupUnplugged);
+      try {
+        await page.click('#btn-refresh-quarantine');
+        await page.waitFor(
+          "document.querySelector('#quarantine-list').textContent.includes('Drive Disconnected')",
+          10_000,
+        );
+        await page.click('.nav-item[data-tab="backup"]');
+        await page.click('#backup-subtab-mirror');
+        await page.waitFor(
+          "document.querySelector('#backup-mirror-banner').textContent.includes('disconnected') && document.querySelector('#btn-apply-backup-mirror').disabled === true",
+          10_000,
+        );
+        assert.equal(
+          await page.evaluate("document.querySelectorAll('.mirror-exact-cb:disabled').length === 1"),
+          true,
+        );
+      } finally {
+        await rename(backupUnplugged, backupRoot);
+      }
+
+      const bulkPcPaths = [];
+      for (let i = 0; i < 105; i += 1) {
+        const payload = Buffer.concat([VALID_PNG_1X1, Buffer.from(`page-item-${i}`)]);
+        const kp = path.join(pcRoot, 'Keep', `pg_${i}.png`);
+        const dp = path.join(pcRoot, 'Dup1', `pg_${i}.png`);
+        await writeFile(kp, payload);
+        await writeFile(dp, payload);
+        await writeFile(path.join(backupRoot, 'Keep', `pg_${i}.png`), payload);
+        await writeFile(path.join(backupRoot, 'Dup1', `pg_${i}.png`), payload);
+        bulkPcPaths.push(dp);
+      }
+      await fetch(`${baseUrl}/api/scan?wait=true`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'all' }),
+      });
+      await fetch(`${baseUrl}/api/soft-delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths: bulkPcPaths, reason: 'duplicate' }),
+      });
+      await page.click('.nav-item[data-tab="overview"]');
+      await page.click('.nav-item[data-tab="backup"]');
+      await page.click('#backup-subtab-mirror');
+      await page.waitFor(
+        "!document.querySelector('#backup-mirror-exact-pagination').classList.contains('hidden') && document.querySelectorAll('.mirror-exact-cb').length === 100",
+        10_000,
+      );
+      await page.click('#btn-backup-mirror-exact-load-more');
+      await page.waitFor(
+        "document.querySelectorAll('.mirror-exact-cb').length === 106 && document.querySelector('#backup-mirror-exact-pagination').classList.contains('hidden')",
+        10_000,
+      );
+
+      assert.deepEqual(page.getDialogs(), []);
+      assert.deepEqual(page.getErrors(), []);
+    } finally {
+      if (page) {
+        await page.close();
+      }
+      await app.close();
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  },
+);
+
+

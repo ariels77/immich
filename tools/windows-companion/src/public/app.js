@@ -89,6 +89,7 @@ const state = {
   bulkDeleteCancelRequested: false,
   bulkDeleteCancelHadFocus: false,
   bulkDeleteMode: 'quarantine',
+  bulkDeleteScope: 'source',
   bulkDeletePlanning: false,
   lastHandledDeleteJobFinishedAt: null,
   visualGroups: [],
@@ -98,6 +99,7 @@ const state = {
   visualDeleting: false,
   visualSelections: new Map(),
   visualDeletedPaths: new Set(),
+  backupView: 'missing',
   backupReport: null,
   backupMissingItems: [],
   backupRelocatedItems: [],
@@ -105,6 +107,20 @@ const state = {
   backupMissingOffset: 0,
   backupRelocatedOffset: 0,
   backupLimit: 500,
+  backupMirrorReport: null,
+  backupMirrorExactItems: [],
+  backupMirrorManualItems: [],
+  backupMirrorIncludeAllExact: true,
+  backupMirrorExcludedExact: new Set(),
+  backupMirrorIncludedExact: new Map(),
+  backupMirrorManualSelections: new Map(),
+  backupMirrorExactOffset: 0,
+  backupMirrorManualOffset: 0,
+  backupMirrorLimit: 100,
+  backupMirrorLoading: false,
+  backupMirrorRequestSeq: 0,
+  backupMirrorPlanning: false,
+  backupMirrorDismissing: false,
   quarantineEntries: [],
   quarantineStats: { activeCount: 0, activeBytes: 0, recycleBinCount: 0 },
   quarantineDir: '',
@@ -928,6 +944,24 @@ function switchExactView(viewName, { load = true } = {}) {
   }
 }
 
+function switchBackupView(viewName, { load = false } = {}) {
+  const validViews = new Set(['missing', 'relocated', 'backup-only', 'mirror']);
+  const nextView = validViews.has(viewName) ? viewName : 'missing';
+  state.backupView = nextView;
+  document.querySelectorAll('.subtab[data-backup-view]').forEach((btn) => {
+    const active = btn.dataset.backupView === nextView;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
+    btn.setAttribute('tabindex', active ? '0' : '-1');
+  });
+  document.querySelectorAll('.backup-view').forEach((panel) => {
+    panel.classList.toggle('active', panel.id === `backup-view-${nextView}`);
+  });
+  if (load && state.activeTab === 'backup' && nextView === 'mirror') {
+    loadBackupMirrorPlan('reset');
+  }
+}
+
 function switchTab(tabName) {
   const tabChanged = state.activeTab !== tabName;
   state.activeTab = tabName;
@@ -960,6 +994,7 @@ function switchTab(tabName) {
     loadVisualDuplicates();
   } else if (tabName === 'backup') {
     loadBackupValidation('reset');
+    loadBackupMirrorPlan('reset');
   } else if (tabName === 'quarantine') {
     loadQuarantine();
   } else if (tabName === 'audit') {
@@ -1365,7 +1400,7 @@ function updateCopyBanner(activeCopyJob) {
     if (copyBtn) {
       const hasBackup = state.backupReport?.backupAvailability?.some((item) => item.available);
       const hasMissing = (state.backupReport?.summary?.missingCount || 0) > 0;
-      copyBtn.disabled = Boolean(state.backupReport && (!hasBackup || !hasMissing));
+      copyBtn.disabled = Boolean(state.bulkDeleteRunning || (state.backupReport && (!hasBackup || !hasMissing)));
     }
     if (state.copyPollTimer) {
       clearInterval(state.copyPollTimer);
@@ -1375,6 +1410,9 @@ function updateCopyBanner(activeCopyJob) {
         showToast(summaryMsg);
       }
       refreshActiveTab();
+    }
+    if (typeof updateBackupMirrorActionButton === 'function') {
+      updateBackupMirrorActionButton();
     }
     return;
   }
@@ -1387,6 +1425,9 @@ function updateCopyBanner(activeCopyJob) {
   document.getElementById('copy-banner-title').textContent =
     `Copying missing files to backup... (${p.processed || 0}/${p.total || 0} processed, ${p.copiedCount || 0} copied, ${p.errorCount || 0} errors)`;
   document.getElementById('copy-banner-detail').textContent = p.currentPath || '';
+  if (typeof updateBackupMirrorActionButton === 'function') {
+    updateBackupMirrorActionButton();
+  }
 }
 
 function startCopyPolling() {
@@ -1400,16 +1441,23 @@ function startCopyPolling() {
     } catch {
       clearInterval(state.copyPollTimer);
       state.copyPollTimer = null;
+      if (typeof updateBackupMirrorActionButton === 'function') {
+        updateBackupMirrorActionButton();
+      }
     }
   }, 500);
+  if (typeof updateBackupMirrorActionButton === 'function') {
+    updateBackupMirrorActionButton();
+  }
 }
 
 function showBulkDeleteCompletionToast(job) {
   if (!job) {
     return;
   }
+  const isBackupScope = job.scope === 'backup' || job.result?.scope === 'backup';
   if (job.error) {
-    showToast(`Bulk soft-delete failed: ${job.error}`);
+    showToast(`${isBackupScope ? 'Backup mirror-delete' : 'Bulk soft-delete'} failed: ${job.error}`);
     return;
   }
   const result = job.result;
@@ -1419,16 +1467,25 @@ function showBulkDeleteCompletionToast(job) {
   const count = Number(result.deletedCount || 0);
   const errCount = Number(result.errorCount || 0);
   const cancelNote = result.cancelled ? ' (cancelled early)' : '';
+  const errDetails = errCount > 0 ? formatErrorDetails(result.errors) : '';
   const immichNote = result.immichScanTriggered
     ? ' & triggered Immich scan'
     : result.immichScanError
       ? ` (Immich rescan failed: ${result.immichScanError})`
       : '';
-  const targetLabel = result.mode === 'recycle-bin' ? 'Recycle Bin' : 'Quarantine';
-  const msg =
-    errCount > 0
-      ? `Bulk soft-deleted ${count.toLocaleString()} file(s), ${errCount.toLocaleString()} error(s)${cancelNote}${immichNote}`
-      : `Bulk soft-deleted ${count.toLocaleString()} file(s) to ${targetLabel}${cancelNote}${immichNote}.`;
+  let msg;
+  if (isBackupScope) {
+    msg =
+      errCount > 0
+        ? `Quarantined ${count.toLocaleString()} file(s) on external backup drive (.immich-companion-quarantine), ${errCount.toLocaleString()} error(s)${cancelNote}${errDetails}`
+        : `Quarantined ${count.toLocaleString()} file(s) on external backup drive (.immich-companion-quarantine)${cancelNote}.`;
+  } else {
+    const targetLabel = result.mode === 'recycle-bin' ? 'Recycle Bin' : 'Quarantine';
+    msg =
+      errCount > 0
+        ? `Bulk soft-deleted ${count.toLocaleString()} file(s), ${errCount.toLocaleString()} error(s)${cancelNote}${immichNote}${errDetails}`
+        : `Bulk soft-deleted ${count.toLocaleString()} file(s) to ${targetLabel}${cancelNote}${immichNote}.`;
+  }
 
   if (result.mode === 'quarantine' && count > 0 && result.batchId) {
     showToast(msg, 'Undo Batch', async () => {
@@ -1458,8 +1515,19 @@ function syncBulkDeleteButtonsDisabled() {
   document.querySelectorAll('.btn-clean-folder, .btn-clean-pair').forEach((btn) => {
     btn.disabled = busy || state.isScanning;
   });
+  const copyBtn = document.getElementById('btn-copy-missing');
+  if (copyBtn) {
+    const hasBackup = state.backupReport?.backupAvailability?.some((item) => item.available);
+    const hasMissing = (state.backupReport?.summary?.missingCount || 0) > 0;
+    copyBtn.disabled = Boolean(
+      state.bulkDeleteRunning || state.copyPollTimer || (state.backupReport && (!hasBackup || !hasMissing)),
+    );
+  }
   updateBulkExactButton();
   setExactResolveButtonsDisabled(state.exactDeleting || state.bulkDeleteRunning);
+  if (typeof updateBackupMirrorActionButton === 'function') {
+    updateBackupMirrorActionButton();
+  }
 }
 
 function stopBulkDeletePolling() {
@@ -1498,7 +1566,11 @@ function updateBulkDeleteBanner(activeDeleteJob) {
     syncBulkDeleteButtonsDisabled();
     if (bannerHadFocus) {
       const stableTarget =
-        state.activeTab === 'exact-duplicates' ? document.querySelector('.exact-subtab.active') : null;
+        state.activeTab === 'exact-duplicates'
+          ? document.querySelector('.exact-subtab.active')
+          : state.activeTab === 'backup'
+            ? document.querySelector('.subtab[data-backup-view].active')
+            : null;
       moveFocusToActiveTabFallback(stableTarget);
     }
     if (
@@ -1515,6 +1587,8 @@ function updateBulkDeleteBanner(activeDeleteJob) {
 
   state.bulkDeleteRunning = true;
   state.bulkDeleteMode = activeDeleteJob.mode || state.config?.softDeleteMode || 'quarantine';
+  state.bulkDeleteScope = activeDeleteJob.scope === 'backup' ? 'backup' : 'source';
+  const isBackupScope = state.bulkDeleteScope === 'backup';
   banner.classList.remove('hidden');
   banner.classList.remove('scan-banner-paused');
   const p = activeDeleteJob.progress || {};
@@ -1531,9 +1605,15 @@ function updateBulkDeleteBanner(activeDeleteJob) {
     progressBar.value = Math.min(total, processed);
   }
   const errSuffix = errors > 0 ? `, ${errors.toLocaleString()} errors` : '';
-  titleEl.textContent = activeDeleteJob.cancelling
-    ? `Stopping bulk soft-delete… (${deleted.toLocaleString()} / ${total.toLocaleString()} moved)`
-    : `Bulk soft-deleting duplicates (${pct}% · ${processed.toLocaleString()} / ${total.toLocaleString()} files · ${formatBytes(completedBytes)} / ${formatBytes(totalBytes)}${errSuffix})`;
+  if (isBackupScope) {
+    titleEl.textContent = activeDeleteJob.cancelling
+      ? `Stopping backup mirror-delete… (${deleted.toLocaleString()} / ${total.toLocaleString()} moved)`
+      : `Mirror-deleting on external backup drive (${pct}% · ${processed.toLocaleString()} / ${total.toLocaleString()} files · ${formatBytes(completedBytes)} / ${formatBytes(totalBytes)}${errSuffix})`;
+  } else {
+    titleEl.textContent = activeDeleteJob.cancelling
+      ? `Stopping bulk soft-delete… (${deleted.toLocaleString()} / ${total.toLocaleString()} moved)`
+      : `Bulk soft-deleting duplicates (${pct}% · ${processed.toLocaleString()} / ${total.toLocaleString()} files · ${formatBytes(completedBytes)} / ${formatBytes(totalBytes)}${errSuffix})`;
+  }
   const detailText = p.currentFile ? splitFilePath(p.currentFile).name : activeDeleteJob.summaryLabel || '';
   detailEl.textContent = detailText;
   detailEl.title = p.currentFile || activeDeleteJob.summaryLabel || '';
@@ -1584,6 +1664,7 @@ function startBulkDeletePolling() {
       const cancelBtn = document.getElementById('btn-cancel-bulk-delete');
       if (state.bulkDeletePollFailures >= 5) {
         const bannerHadFocus = Boolean(banner?.contains(document.activeElement) || state.bulkDeleteCancelHadFocus);
+        const lostScope = state.bulkDeleteScope;
         stopBulkDeletePolling();
         state.bulkDeleteRunning = false;
         state.bulkDeleteCancelRequested = false;
@@ -1599,10 +1680,18 @@ function startBulkDeletePolling() {
         syncBulkDeleteButtonsDisabled();
         if (bannerHadFocus) {
           const stableTarget =
-            state.activeTab === 'exact-duplicates' ? document.querySelector('.exact-subtab.active') : null;
+            state.activeTab === 'exact-duplicates'
+              ? document.querySelector('.exact-subtab.active')
+              : state.activeTab === 'backup'
+                ? document.querySelector('.subtab[data-backup-view].active')
+                : null;
           moveFocusToActiveTabFallback(stableTarget);
         }
-        showToast('Lost connection to companion server while polling bulk soft-delete progress.');
+        showToast(
+          lostScope === 'backup'
+            ? 'Lost connection to companion server while polling backup mirror-delete progress.'
+            : 'Lost connection to companion server while polling bulk soft-delete progress.',
+        );
         return;
       }
       if (state.bulkDeletePollFailures >= 2 && banner) {
@@ -1687,6 +1776,10 @@ function applyBadges(badges) {
   } else {
     backupBadge.textContent = badges.missingBackupCount === 0 ? 'OK' : String(badges.missingBackupCount);
   }
+  const mirrorBadge = document.getElementById('backup-mirror-badge');
+  if (mirrorBadge && typeof badges.pendingMirrorCount === 'number') {
+    mirrorBadge.textContent = String(badges.pendingMirrorCount);
+  }
 }
 
 async function loadBadgesOnly() {
@@ -1735,6 +1828,7 @@ async function loadOverview() {
       missingBackupCount: overview.missingBackupCount,
       totalSourceFiles: overview.sourceStats.totalFiles,
       auditTotalCount: overview.auditSummary?.totalCount ?? 0,
+      pendingMirrorCount: overview.pendingMirrorCount ?? 0,
     });
     updateImmichSidebar(overview.immich);
     if (!state.scanStarting && !state.scanPollingActive) {
@@ -1781,6 +1875,10 @@ async function loadOverview() {
       overview.quarantine.recycleBinCount > 0
         ? ` · ${overview.quarantine.recycleBinCount} sent to Windows Recycle Bin`
         : '';
+    const mirrorNote =
+      Number(overview.pendingMirrorCount || 0) > 0
+        ? ` · ${Number(overview.pendingMirrorCount).toLocaleString()} PC deletion(s) pending mirror`
+        : '';
 
     document.getElementById('overview-kpis').innerHTML = `
       <div class="kpi-card">
@@ -1796,7 +1894,7 @@ async function loadOverview() {
       <div class="kpi-card">
         <div class="kpi-label">External Backup Indexed</div>
         <div class="kpi-value" id="kpi-backup-media">${Number(overview.backupStats.totalFiles).toLocaleString()}</div>
-        <div class="kpi-sub">${formatBytes(overview.backupStats.totalBytes)} · ${Number(overview.backupStats.uniqueHashes).toLocaleString()} unique files</div>
+        <div class="kpi-sub">${formatBytes(overview.backupStats.totalBytes)} · ${Number(overview.backupStats.uniqueHashes).toLocaleString()} unique files${escapeHtml(mirrorNote)}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Soft-Deleted Quarantine</div>
@@ -3604,6 +3702,657 @@ async function loadBackupValidation(mode = 'reset') {
   }
 }
 
+function getBackupMirrorSelectionPayload() {
+  const manualSelections = [...state.backupMirrorManualSelections.entries()].map(([intentId, info]) => ({
+    intentId,
+    backupPath: info.backupPath,
+  }));
+  const exactManualSelections = state.backupMirrorIncludeAllExact
+    ? []
+    : [...state.backupMirrorIncludedExact.entries()].map(([intentId, info]) => ({
+        intentId,
+        backupPath: info.backupPath,
+      }));
+  return {
+    includeAllExact: state.backupMirrorIncludeAllExact,
+    excludedExactIntentIds: state.backupMirrorIncludeAllExact ? [...state.backupMirrorExcludedExact] : [],
+    selections: [...exactManualSelections, ...manualSelections],
+  };
+}
+
+function getBackupMirrorSelectedCount() {
+  const s = state.backupMirrorReport?.summary;
+  const availableExactTotal = Number(s?.availableExactCount ?? s?.exactMatchCount ?? 0);
+  const loadedUnavailableExcluded = [...state.backupMirrorExcludedExact].filter((id) => {
+    const found = state.backupMirrorExactItems.find((item) => item.intentId === id);
+    return Boolean(found && !found.backupAvailable);
+  }).length;
+  const effectiveExcludedCount = Math.max(0, state.backupMirrorExcludedExact.size - loadedUnavailableExcluded);
+  const exactSelected = state.backupMirrorIncludeAllExact
+    ? Math.max(0, availableExactTotal - effectiveExcludedCount)
+    : state.backupMirrorIncludedExact.size;
+  const manualSelected = state.backupMirrorManualSelections.size;
+  return {
+    exactSelected,
+    manualSelected,
+    totalSelected: exactSelected + manualSelected,
+  };
+}
+
+function syncMirrorExactSelectAllState() {
+  const selectAll = document.getElementById('mirror-exact-select-all');
+  if (!selectAll) {
+    return;
+  }
+  const s = state.backupMirrorReport?.summary;
+  const availableTotal = Number(s?.availableExactCount ?? s?.exactMatchCount ?? 0);
+  const { exactSelected } = getBackupMirrorSelectedCount();
+  selectAll.disabled = availableTotal === 0;
+  selectAll.checked = availableTotal > 0 && exactSelected >= availableTotal;
+  selectAll.indeterminate = availableTotal > 0 && exactSelected > 0 && exactSelected < availableTotal;
+}
+
+function updateBackupMirrorPaginationControls() {
+  const s = state.backupMirrorReport?.summary;
+  const busy = state.backupMirrorLoading || state.bulkDeleteRunning;
+
+  const exactPagination = document.getElementById('backup-mirror-exact-pagination');
+  const exactBtn = document.getElementById('btn-backup-mirror-exact-load-more');
+  const exactRemaining = s ? Math.max(0, Number(s.exactMatchCount || 0) - state.backupMirrorExactItems.length) : 0;
+  const hasMoreExact = Boolean(s?.hasMoreExact && exactRemaining > 0);
+  if (exactPagination) {
+    exactPagination.classList.toggle('hidden', !hasMoreExact);
+  }
+  if (exactBtn) {
+    exactBtn.disabled = busy;
+    const nextBatch = Math.min(state.backupMirrorLimit, exactRemaining);
+    exactBtn.textContent = state.backupMirrorLoading
+      ? 'Loading…'
+      : `Load ${nextBatch.toLocaleString()} More (${exactRemaining.toLocaleString()} remaining)`;
+  }
+
+  const manualPagination = document.getElementById('backup-mirror-manual-pagination');
+  const manualBtn = document.getElementById('btn-backup-mirror-manual-load-more');
+  const manualRemaining = s ? Math.max(0, Number(s.manualReviewCount || 0) - state.backupMirrorManualItems.length) : 0;
+  const hasMoreManual = Boolean(s?.hasMoreManual && manualRemaining > 0);
+  if (manualPagination) {
+    manualPagination.classList.toggle('hidden', !hasMoreManual);
+  }
+  if (manualBtn) {
+    manualBtn.disabled = busy;
+    const nextBatch = Math.min(state.backupMirrorLimit, manualRemaining);
+    manualBtn.textContent = state.backupMirrorLoading
+      ? 'Loading…'
+      : `Load ${nextBatch.toLocaleString()} More (${manualRemaining.toLocaleString()} remaining)`;
+  }
+}
+
+function updateBackupMirrorActionButton() {
+  const applyBtn = document.getElementById('btn-apply-backup-mirror');
+  const dismissManualBtn = document.getElementById('btn-mirror-dismiss-all-manual');
+  const dismissAbsentBtn = document.getElementById('btn-mirror-dismiss-absent');
+  const busy =
+    state.bulkDeleteRunning ||
+    state.bulkDeletePlanning ||
+    state.backupMirrorPlanning ||
+    state.backupMirrorDismissing ||
+    Boolean(state.copyPollTimer) ||
+    state.isScanning;
+  const s = state.backupMirrorReport?.summary;
+  const hasAvailableBackup = Boolean(s?.hasAvailableBackup);
+  const { totalSelected } = getBackupMirrorSelectedCount();
+  if (applyBtn) {
+    applyBtn.disabled = busy || state.backupMirrorLoading || !hasAvailableBackup || totalSelected === 0;
+    applyBtn.textContent = state.backupMirrorPlanning
+      ? 'Calculating…'
+      : `Apply Mirror-Delete (${totalSelected.toLocaleString()} Selected)`;
+  }
+  if (dismissManualBtn) {
+    const manualCount = Number(s?.manualReviewCount || 0);
+    dismissManualBtn.classList.toggle('hidden', manualCount === 0);
+    dismissManualBtn.disabled = busy || state.backupMirrorLoading || manualCount === 0;
+    dismissManualBtn.textContent = `Dismiss All Manual Review (${manualCount.toLocaleString()})`;
+  }
+  if (dismissAbsentBtn) {
+    const absentCount = s?.hasIndexedBackup ? Number(s?.alreadyAbsentCount || 0) : 0;
+    dismissAbsentBtn.classList.toggle('hidden', absentCount === 0);
+    dismissAbsentBtn.disabled = busy || state.backupMirrorLoading || absentCount === 0;
+    dismissAbsentBtn.textContent = `Dismiss Already-Absent (${absentCount.toLocaleString()})`;
+  }
+  document.querySelectorAll('.btn-mirror-dismiss').forEach((btn) => {
+    btn.disabled = busy || state.backupMirrorLoading;
+  });
+  updateBackupMirrorPaginationControls();
+}
+
+function formatMirrorManualReason(reason) {
+  if (reason === 'no-source-copy') {
+    return { label: 'No Copy Left on PC', pillClass: 'pill-red' };
+  }
+  if (reason === 'unmapped-source-folder') {
+    return { label: 'Unmapped Source Folder', pillClass: 'pill-yellow' };
+  }
+  return { label: 'Relocated on Backup', pillClass: 'pill-yellow' };
+}
+
+function renderBackupMirrorSummary() {
+  const summaryEl = document.getElementById('backup-mirror-summary');
+  const badgeEl = document.getElementById('backup-mirror-badge');
+  const bannerEl = document.getElementById('backup-mirror-banner');
+  const s = state.backupMirrorReport?.summary;
+  if (!s) {
+    if (summaryEl) {
+      summaryEl.textContent = '';
+    }
+    if (bannerEl) {
+      bannerEl.className = 'hidden';
+      bannerEl.innerHTML = '';
+    }
+    return;
+  }
+  const actionableCount = Number(s.exactMatchCount || 0) + Number(s.manualReviewCount || 0);
+  if (badgeEl) {
+    badgeEl.textContent = String(actionableCount);
+  }
+  if (bannerEl) {
+    if (!s.hasIndexedBackup) {
+      bannerEl.className = 'status-banner status-warn';
+      bannerEl.innerHTML =
+        '<strong>External backup drive not scanned yet.</strong> Connect your external backup drive and click <strong>Scan &amp; Validate</strong> to match your remembered PC deletions against backup copies.';
+    } else if (!s.hasAvailableBackup && actionableCount > 0) {
+      bannerEl.className = 'status-banner status-warn';
+      bannerEl.innerHTML =
+        '<strong>External backup drive is disconnected.</strong> Showing cached matches — reconnect your backup drive before applying mirror-deletes.';
+    } else {
+      bannerEl.className = 'hidden';
+      bannerEl.innerHTML = '';
+    }
+  }
+  if (summaryEl) {
+    if (!s.hasIndexedBackup) {
+      summaryEl.textContent = `${Number(s.pendingIntentsCount || 0).toLocaleString()} remembered PC deletion(s) waiting for an initial external backup scan`;
+      return;
+    }
+    const parts = [
+      `${Number(s.exactMatchCount || 0).toLocaleString()} exact match(es) ready (${formatBytes(s.exactMatchBytes || 0)})`,
+      `${Number(s.manualReviewCount || 0).toLocaleString()} needing manual review`,
+    ];
+    if (Number(s.protectedOnlyCopyCount || 0) > 0) {
+      parts.push(`${Number(s.protectedOnlyCopyCount).toLocaleString()} protected (only copy on backup)`);
+    }
+    if (Number(s.alreadyAbsentCount || 0) > 0) {
+      parts.push(`${Number(s.alreadyAbsentCount).toLocaleString()} already absent on backup`);
+    }
+    if (!s.hasAvailableBackup && actionableCount > 0) {
+      parts.push('External backup drive disconnected — connect drive before applying');
+    }
+    summaryEl.textContent = parts.join(' · ');
+  }
+}
+
+function renderBackupMirrorExact() {
+  const container = document.getElementById('backup-mirror-exact-list');
+  const notice = document.getElementById('backup-mirror-exact-notice');
+  const s = state.backupMirrorReport?.summary;
+  if (!container || !s) {
+    return;
+  }
+  if (Number(s.exactMatchCount || 0) > state.backupMirrorExactItems.length) {
+    notice.textContent = `Showing ${state.backupMirrorExactItems.length.toLocaleString()} of ${Number(s.exactMatchCount).toLocaleString()} exact match(es). All connected exact matches remain pre-checked unless unchecked.`;
+    notice.classList.remove('hidden');
+  } else {
+    notice.classList.add('hidden');
+  }
+
+  if (state.backupMirrorExactItems.length === 0) {
+    container.innerHTML = !s.hasIndexedBackup
+      ? '<div class="empty-state">No external backup files indexed yet. Connect your backup drive and click <strong>Scan &amp; Validate</strong> to see exact mirror-delete matches.</div>'
+      : '<div class="empty-state">No exact-path backup matches pending mirror-delete. Soft-deleted PC duplicates with matching backup paths and SHA-256 will appear here automatically.</div>';
+    updateBackupMirrorPaginationControls();
+    return;
+  }
+
+  container.innerHTML = `
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th><input type="checkbox" id="mirror-exact-select-all" aria-label="Select all exact backup matches" /></th>
+            <th>Preview</th>
+            <th>Backup Path &amp; Original PC Deletion</th>
+            <th>Size</th>
+            <th>Safety Check</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${state.backupMirrorExactItems
+            .map((item) => {
+              const isSelected = state.backupMirrorIncludeAllExact
+                ? !state.backupMirrorExcludedExact.has(item.intentId)
+                : state.backupMirrorIncludedExact.has(item.intentId);
+              const isChecked = item.backupAvailable && isSelected;
+              const pUrl = previewUrl(item.backupPath);
+              const previewCell =
+                item.backupAvailable && item.previewable
+                  ? item.mediaType === 'video'
+                    ? `<button type="button" class="thumb-btn" data-preview-url="${escapeHtml(pUrl)}" data-preview-title="${escapeHtml(item.backupPath)}" data-preview-video="true" aria-label="Preview video ${escapeHtml(item.fileName)}"><span class="thumb-video-mini">▶ VID</span></button>`
+                    : `<button type="button" class="thumb-btn" data-preview-url="${escapeHtml(pUrl)}" data-preview-title="${escapeHtml(item.backupPath)}" data-preview-video="false" aria-label="Preview ${escapeHtml(item.fileName)}"><img class="thumb-mini" src="${escapeHtml(pUrl)}" loading="lazy" alt="${escapeHtml(item.fileName)}" /></button>`
+                  : item.backupAvailable && item.ext
+                    ? `<span class="muted">${escapeHtml(item.ext)}</span>`
+                    : '<span class="muted">-</span>';
+              const availPill = item.backupAvailable
+                ? `<span class="pill pill-green">${Number(item.remainingBackupCopiesAfter)} copy(ies) kept on Backup</span>`
+                : '<span class="pill pill-red">Drive Disconnected</span>';
+              return `
+                <tr data-intent-id="${escapeHtml(item.intentId)}">
+                  <td><input type="checkbox" class="mirror-exact-cb" data-intent-id="${escapeHtml(item.intentId)}" data-backup-path="${escapeHtml(item.backupPath)}" data-size="${Number(item.size || 0)}" aria-label="Mirror-delete ${escapeHtml(item.fileName)}" ${isChecked ? 'checked' : ''} ${item.backupAvailable ? '' : 'disabled'} /></td>
+                  <td>${previewCell}</td>
+                  <td>
+                    <div class="mono break-all">${escapeHtml(item.backupPath)}</div>
+                    <div class="mirror-subpath mono">PC deleted: ${escapeHtml(item.sourcePath)} · PC copies remaining: ${Number(item.sourceCopyCount || 0)}</div>
+                  </td>
+                  <td>${formatBytes(item.size)}</td>
+                  <td>${availPill}</td>
+                  <td><button type="button" class="btn btn-ghost btn-xs btn-mirror-dismiss" data-intent-id="${escapeHtml(item.intentId)}" aria-label="Dismiss mirror-delete for ${escapeHtml(item.fileName)}">Dismiss</button></td>
+                </tr>
+              `;
+            })
+            .join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+  syncMirrorExactSelectAllState();
+  updateBackupMirrorPaginationControls();
+}
+
+function renderBackupMirrorManual() {
+  const container = document.getElementById('backup-mirror-manual-list');
+  const notice = document.getElementById('backup-mirror-manual-notice');
+  const s = state.backupMirrorReport?.summary;
+  if (!container || !s) {
+    return;
+  }
+  if (Number(s.manualReviewCount || 0) > state.backupMirrorManualItems.length) {
+    notice.textContent = `Showing ${state.backupMirrorManualItems.length.toLocaleString()} of ${Number(s.manualReviewCount).toLocaleString()} manual review item(s).`;
+    notice.classList.remove('hidden');
+  } else {
+    notice.classList.add('hidden');
+  }
+
+  if (state.backupMirrorManualItems.length === 0) {
+    container.innerHTML = !s.hasIndexedBackup
+      ? '<div class="empty-state">Scan your external backup drive to check for relocated or ambiguous backup copies.</div>'
+      : '<div class="empty-state">No relocated or ambiguous backup copies need manual review.</div>';
+    updateBackupMirrorPaginationControls();
+    return;
+  }
+
+  container.innerHTML = state.backupMirrorManualItems
+    .map((item) => {
+      const reasonInfo = formatMirrorManualReason(item.reason);
+      const selected = state.backupMirrorManualSelections.get(item.intentId);
+      const pcCopyText =
+        Number(item.sourceCopyCount || 0) > 0
+          ? `${Number(item.sourceCopyCount)} copy(ies) on PC`
+          : '0 copies indexed on PC';
+      const sourceFileName = splitFilePath(item.sourcePath).name || item.sourcePath;
+      return `
+        <div class="mirror-manual-card" data-intent-id="${escapeHtml(item.intentId)}" data-sha="${escapeHtml(item.sha256)}" data-max-deletable="${Number(item.maxDeletable || 0)}">
+          <div class="mirror-manual-head">
+            <div class="mirror-manual-title">
+              <div class="dup-pills">
+                <span class="pill ${reasonInfo.pillClass}">${escapeHtml(reasonInfo.label)}</span>
+                <span class="pill pill-blue">${Number(item.backupCopyCount)} backup copies · select up to 1 · at least 1 kept on Backup</span>
+                <span class="muted">${escapeHtml(pcCopyText)} · ${formatBytes(item.size)}</span>
+              </div>
+              <div class="mono break-all">PC deleted: ${escapeHtml(item.sourcePath)}</div>
+            </div>
+            <button type="button" class="btn btn-secondary btn-xs btn-mirror-dismiss" data-intent-id="${escapeHtml(item.intentId)}" aria-label="Dismiss mirror-delete for ${escapeHtml(sourceFileName)}">Dismiss</button>
+          </div>
+          <div class="mirror-candidates-list">
+            ${(item.candidates || [])
+              .map((cand) => {
+                const isSelected = Boolean(cand.backupAvailable && selected && selected.backupPath === cand.backupPath);
+                const pUrl = previewUrl(cand.backupPath);
+                const previewBtn =
+                  cand.backupAvailable && cand.previewable
+                    ? cand.mediaType === 'video'
+                      ? `<button type="button" class="thumb-btn" data-preview-url="${escapeHtml(pUrl)}" data-preview-title="${escapeHtml(cand.backupPath)}" data-preview-video="true" aria-label="Preview video ${escapeHtml(cand.fileName)}"><span class="thumb-video-mini">▶ VID</span></button>`
+                      : `<button type="button" class="thumb-btn" data-preview-url="${escapeHtml(pUrl)}" data-preview-title="${escapeHtml(cand.backupPath)}" data-preview-video="false" aria-label="Preview ${escapeHtml(cand.fileName)}"><img class="thumb-mini" src="${escapeHtml(pUrl)}" loading="lazy" alt="${escapeHtml(cand.fileName)}" /></button>`
+                    : '';
+                return `
+                  <div class="mirror-candidate-row ${isSelected ? 'is-selected' : ''}">
+                    <div class="mirror-candidate-main">
+                      ${previewBtn}
+                      <label class="mirror-candidate-label">
+                        <input type="checkbox" class="mirror-manual-cb" data-intent-id="${escapeHtml(item.intentId)}" data-backup-path="${escapeHtml(cand.backupPath)}" data-sha="${escapeHtml(item.sha256)}" data-size="${Number(cand.size || 0)}" data-max-deletable="${Number(item.maxDeletable || 0)}" aria-label="Select backup copy ${escapeHtml(cand.backupPath)}" ${isSelected ? 'checked' : ''} ${cand.backupAvailable ? '' : 'disabled'} />
+                        <div class="mirror-candidate-info">
+                          <div class="mono break-all">${escapeHtml(cand.backupPath)}</div>
+                          <div class="muted">${formatBytes(cand.size)}${cand.exactPathMatch ? ' · Same relative path' : ''}</div>
+                        </div>
+                      </label>
+                    </div>
+                    ${cand.backupAvailable ? '<span class="pill pill-green">Connected</span>' : '<span class="pill pill-red">Drive Disconnected</span>'}
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+  updateBackupMirrorPaginationControls();
+}
+
+async function loadBackupMirrorPlan(mode = 'reset', { preserveSelections = false, prunedIntentIds = [] } = {}) {
+  if (mode !== 'reset' && (state.backupMirrorLoading || state.bulkDeleteRunning)) {
+    return;
+  }
+  const exactPaginationEl = document.getElementById('backup-mirror-exact-pagination');
+  const manualPaginationEl = document.getElementById('backup-mirror-manual-pagination');
+  const exactPaginationHadFocus =
+    mode === 'append-exact' && Boolean(exactPaginationEl && exactPaginationEl.contains(document.activeElement));
+  const manualPaginationHadFocus =
+    mode === 'append-manual' && Boolean(manualPaginationEl && manualPaginationEl.contains(document.activeElement));
+
+  const nextExactOffset = mode === 'append-exact' ? state.backupMirrorExactItems.length : 0;
+  const nextManualOffset = mode === 'append-manual' ? state.backupMirrorManualItems.length : 0;
+  const nextLimit =
+    mode === 'reset' && preserveSelections
+      ? Math.min(500, Math.max(state.backupMirrorLimit, state.backupMirrorExactItems.length, state.backupMirrorManualItems.length))
+      : state.backupMirrorLimit;
+
+  if (mode === 'reset') {
+    if (preserveSelections) {
+      for (const id of prunedIntentIds) {
+        state.backupMirrorExcludedExact.delete(id);
+        state.backupMirrorIncludedExact.delete(id);
+        state.backupMirrorManualSelections.delete(id);
+      }
+    } else {
+      state.backupMirrorIncludeAllExact = true;
+      state.backupMirrorExcludedExact.clear();
+      state.backupMirrorIncludedExact.clear();
+      state.backupMirrorManualSelections.clear();
+      const exactList = document.getElementById('backup-mirror-exact-list');
+      const manualList = document.getElementById('backup-mirror-manual-list');
+      if (exactList && state.backupMirrorReport === null) {
+        exactList.innerHTML = '<div class="empty-state">Checking remembered PC deletions against external backup...</div>';
+      }
+      if (manualList && state.backupMirrorReport === null) {
+        manualList.innerHTML = '<div class="empty-state">Loading manual review items...</div>';
+      }
+    }
+  }
+
+  const reqId = ++state.backupMirrorRequestSeq;
+  state.backupMirrorLoading = true;
+  updateBackupMirrorActionButton();
+  try {
+    const params = new URLSearchParams({
+      limit: String(nextLimit),
+      exactOffset: String(nextExactOffset),
+      manualOffset: String(nextManualOffset),
+    });
+    const report = await api(`/api/backup/mirror-plan?${params.toString()}`);
+    if (reqId !== state.backupMirrorRequestSeq) {
+      return;
+    }
+    state.backupMirrorReport = report;
+    let firstAppendedExactId = null;
+    let firstAppendedManualId = null;
+
+    if (mode === 'append-exact') {
+      const seen = new Set(state.backupMirrorExactItems.map((i) => i.intentId));
+      const uniqueNew = (report.exactMatches || []).filter((i) => !seen.has(i.intentId));
+      firstAppendedExactId = uniqueNew[0]?.intentId || null;
+      state.backupMirrorExactItems = [...state.backupMirrorExactItems, ...uniqueNew];
+      state.backupMirrorExactOffset = state.backupMirrorExactItems.length;
+    } else if (mode === 'reset') {
+      state.backupMirrorExactItems = report.exactMatches || [];
+      state.backupMirrorExactOffset = state.backupMirrorExactItems.length;
+    }
+
+    if (mode === 'append-manual') {
+      const seen = new Set(state.backupMirrorManualItems.map((i) => i.intentId));
+      const uniqueNew = (report.needsManualReview || []).filter((i) => !seen.has(i.intentId));
+      firstAppendedManualId = uniqueNew[0]?.intentId || null;
+      state.backupMirrorManualItems = [...state.backupMirrorManualItems, ...uniqueNew];
+      state.backupMirrorManualOffset = state.backupMirrorManualItems.length;
+    } else if (mode === 'reset') {
+      state.backupMirrorManualItems = report.needsManualReview || [];
+      state.backupMirrorManualOffset = state.backupMirrorManualItems.length;
+    }
+
+    if (preserveSelections) {
+      const activeExactIds = new Set(state.backupMirrorExactItems.map((i) => i.intentId));
+      const activeManualIds = new Set(state.backupMirrorManualItems.map((i) => i.intentId));
+      if (!report.summary.hasMoreExact) {
+        for (const id of [...state.backupMirrorExcludedExact]) {
+          if (!activeExactIds.has(id)) {
+            state.backupMirrorExcludedExact.delete(id);
+          }
+        }
+        for (const id of [...state.backupMirrorIncludedExact.keys()]) {
+          if (!activeExactIds.has(id)) {
+            state.backupMirrorIncludedExact.delete(id);
+          }
+        }
+      }
+      if (!report.summary.hasMoreManual) {
+        for (const id of [...state.backupMirrorManualSelections.keys()]) {
+          if (!activeManualIds.has(id)) {
+            state.backupMirrorManualSelections.delete(id);
+          }
+        }
+      }
+    }
+
+    renderBackupMirrorSummary();
+    if (mode === 'append-exact') {
+      renderBackupMirrorExact();
+      if (exactPaginationHadFocus && !report.summary.hasMoreExact && firstAppendedExactId) {
+        const container = document.getElementById('backup-mirror-exact-list');
+        focusFirstAppendedGroup(
+          container,
+          `tr[data-intent-id="${CSS.escape(firstAppendedExactId)}"]`,
+          'backup-subtab-mirror',
+        );
+      }
+    } else if (mode === 'append-manual') {
+      renderBackupMirrorManual();
+      if (manualPaginationHadFocus && !report.summary.hasMoreManual && firstAppendedManualId) {
+        const container = document.getElementById('backup-mirror-manual-list');
+        focusFirstAppendedGroup(
+          container,
+          `.mirror-manual-card[data-intent-id="${CSS.escape(firstAppendedManualId)}"]`,
+          'backup-subtab-mirror',
+        );
+      }
+    } else {
+      renderBackupMirrorExact();
+      renderBackupMirrorManual();
+    }
+  } catch (error) {
+    if (reqId === state.backupMirrorRequestSeq) {
+      if (mode === 'reset') {
+        const exactList = document.getElementById('backup-mirror-exact-list');
+        const manualList = document.getElementById('backup-mirror-manual-list');
+        if (exactList) {
+          exactList.innerHTML = `<div class="empty-state">Could not load backup mirror plan: ${escapeHtml(error.message)}</div>`;
+        }
+        if (manualList) {
+          manualList.innerHTML = `<div class="empty-state">Could not load manual review items: ${escapeHtml(error.message)}</div>`;
+        }
+      }
+      showToast(error.message);
+    }
+  } finally {
+    if (reqId === state.backupMirrorRequestSeq) {
+      state.backupMirrorLoading = false;
+      updateBackupMirrorActionButton();
+    }
+  }
+}
+
+async function runBackupMirrorPlanAndExecute(triggerBtn = null) {
+  if (
+    state.backupMirrorPlanning ||
+    state.bulkDeleteRunning ||
+    state.bulkDeletePlanning ||
+    Boolean(state.copyPollTimer) ||
+    state.isScanning
+  ) {
+    return;
+  }
+  const payload = getBackupMirrorSelectionPayload();
+  const { totalSelected } = getBackupMirrorSelectedCount();
+  if (totalSelected === 0) {
+    showToast('Select at least one backup file to mirror-delete.');
+    return;
+  }
+
+  state.backupMirrorPlanning = true;
+  updateBackupMirrorActionButton();
+  let restoreFocus = false;
+
+  try {
+    const plan = await api('/api/backup/mirror-plan', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (!plan || plan.fileCount === 0) {
+      restoreFocus = true;
+      const warnMsg = plan?.warnings?.length
+        ? plan.warnings.join(' ')
+        : 'No eligible backup files to mirror-delete (files may be protected as the last copy or on a disconnected drive).';
+      showToast(warnMsg);
+      return;
+    }
+
+    const folderLines = (plan.folderBreakdown || []).map(
+      (item) => `${item.folderPath} — ${item.fileCount.toLocaleString()} file(s) (${formatBytes(item.bytes)})`,
+    );
+    const moreFolders =
+      plan.totalAffectedFolders > folderLines.length
+        ? [`…and ${(plan.totalAffectedFolders - folderLines.length).toLocaleString()} more folder(s)`]
+        : [];
+    const sampleLines = (plan.samplePaths || []).slice(0, 5);
+    const moreFiles =
+      plan.fileCount > sampleLines.length
+        ? [`…and ${(plan.fileCount - sampleLines.length).toLocaleString()} more file(s)`]
+        : [];
+    const detail = [
+      'Backup folders affected:',
+      ...folderLines,
+      ...moreFolders,
+      '',
+      'Sample backup files to quarantine:',
+      ...sampleLines,
+      ...moreFiles,
+    ].join('\n');
+
+    const confirmed = await openConfirmDialog({
+      title: 'Preview & Confirm External Backup Mirror-Delete',
+      warning: plan.warnings?.length ? plan.warnings.join(' ') : '',
+      message: `Quarantine ${plan.fileCount.toLocaleString()} file(s) (${formatBytes(plan.totalBytes)} · ${plan.exactCount.toLocaleString()} exact, ${plan.manualCount.toLocaleString()} manual review) into ${plan.quarantineDirName} on the same external backup drive? ${plan.keptSafeguard}`,
+      detail,
+      confirmLabel: `Mirror-Delete ${plan.fileCount.toLocaleString()} File(s)`,
+      triggerElement: triggerBtn,
+    });
+    if (!confirmed) {
+      restoreFocus = true;
+      return;
+    }
+
+    const started = await api('/api/backup/mirror-delete', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...payload,
+        expectedPlanToken: plan.planToken,
+      }),
+    });
+    if (!started.started) {
+      restoreFocus = true;
+      showToast(started.message || 'No eligible backup files to mirror-delete.');
+      await loadBackupMirrorPlan('reset');
+      loadBadgesOnly();
+      return;
+    }
+    updateBulkDeleteBanner(started.activeDeleteJob);
+    if (started.activeDeleteJob?.running) {
+      startBulkDeletePolling();
+    } else if (started.activeDeleteJob?.finishedAt) {
+      state.lastHandledDeleteJobFinishedAt = started.activeDeleteJob.finishedAt;
+      showBulkDeleteCompletionToast(started.activeDeleteJob);
+      refreshActiveTab();
+    }
+  } catch (error) {
+    restoreFocus = true;
+    showToast(error.message);
+  } finally {
+    state.backupMirrorPlanning = false;
+    updateBackupMirrorActionButton();
+    if (restoreFocus && triggerBtn && triggerBtn.isConnected && !triggerBtn.disabled) {
+      triggerBtn.focus();
+    }
+  }
+}
+
+async function dismissBackupMirrorIntents(payload, { triggerElement = null } = {}) {
+  if (state.backupMirrorDismissing || state.bulkDeleteRunning || Boolean(state.copyPollTimer)) {
+    return;
+  }
+  const triggerWasInsideMirror = Boolean(
+    triggerElement && document.getElementById('backup-view-mirror')?.contains(triggerElement),
+  );
+  const triggerListId = triggerElement?.closest('#backup-mirror-exact-list')
+    ? 'backup-mirror-exact-list'
+    : triggerElement?.closest('#backup-mirror-manual-list')
+      ? 'backup-mirror-manual-list'
+      : null;
+
+  state.backupMirrorDismissing = true;
+  updateBackupMirrorActionButton();
+  let dismissSucceeded = false;
+  try {
+    const res = await api('/api/backup/mirror-dismiss', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const count = Number(res.dismissedCount || 0);
+    showToast(
+      count > 0
+        ? `Dismissed ${count.toLocaleString()} mirror-delete item(s) — backup files left untouched.`
+        : 'No pending mirror-delete items to dismiss.',
+    );
+    const prunedIds = Array.isArray(payload.intentIds) ? payload.intentIds : [];
+    if (payload.dismissAllManual) {
+      state.backupMirrorManualSelections.clear();
+    }
+    await loadBackupMirrorPlan('reset', { preserveSelections: true, prunedIntentIds: prunedIds });
+    loadBadgesOnly();
+    dismissSucceeded = true;
+  } catch (error) {
+    showToast(error.message);
+  } finally {
+    state.backupMirrorDismissing = false;
+    updateBackupMirrorActionButton();
+    if (dismissSucceeded && triggerWasInsideMirror) {
+      const container = triggerListId ? document.getElementById(triggerListId) : null;
+      const nextFocus =
+        container?.querySelector('.btn-mirror-dismiss:not([disabled])') ||
+        document.getElementById('backup-subtab-mirror');
+      if (nextFocus && typeof nextFocus.focus === 'function') {
+        nextFocus.focus();
+      }
+    }
+  }
+}
+
 function renderQuarantineTable() {
   const container = document.getElementById('quarantine-list');
   const filter = document.getElementById('quarantine-search').value.trim().toLowerCase();
@@ -3611,7 +4360,9 @@ function renderQuarantineTable() {
     ? state.quarantineEntries.filter(
         (e) =>
           String(e.originalPath || '').toLowerCase().includes(filter) ||
+          String(e.quarantinePath || '').toLowerCase().includes(filter) ||
           String(e.reason || '').toLowerCase().includes(filter) ||
+          String(e.scope || '').toLowerCase().includes(filter) ||
           String(e.batchId || '').toLowerCase().includes(filter),
       )
     : state.quarantineEntries;
@@ -3631,9 +4382,13 @@ function renderQuarantineTable() {
   }
 
   const totalActiveByBatch = new Map();
+  const batchHasBackup = new Map();
   for (const item of state.quarantineEntries) {
     if (!item.restoredAt && !item.purgedAt && item.mode === 'quarantine') {
       totalActiveByBatch.set(item.batchId, (totalActiveByBatch.get(item.batchId) || 0) + 1);
+      if (item.scope === 'backup') {
+        batchHasBackup.set(item.batchId, true);
+      }
     }
   }
   const visibleBatchIds = new Set(
@@ -3646,7 +4401,8 @@ function renderQuarantineTable() {
     .map((batchId) => {
       const totalCount = totalActiveByBatch.get(batchId) || 0;
       const suffix = filter ? ' total files' : ' files';
-      return `<button type="button" class="btn btn-secondary btn-sm btn-restore-batch" data-batch-id="${escapeHtml(batchId)}">Undo Batch ${escapeHtml(batchId.slice(0, 15))} (${totalCount}${suffix})</button>`;
+      const labelPrefix = batchHasBackup.get(batchId) ? 'Undo Backup Batch' : 'Undo Batch';
+      return `<button type="button" class="btn btn-secondary btn-sm btn-restore-batch" data-batch-id="${escapeHtml(batchId)}">${labelPrefix} ${escapeHtml(batchId.slice(0, 15))} (${totalCount}${suffix})</button>`;
     })
     .join(' ');
 
@@ -3669,6 +4425,8 @@ function renderQuarantineTable() {
           ${entries
             .map((entry) => {
               const isClosed = Boolean(entry.restoredAt || entry.purgedAt);
+              const isBackup = entry.scope === 'backup';
+              const isBackupDisconnected = isBackup && entry.backupAvailable === false && !isClosed;
               const statusBadge = entry.restoredAt
                 ? '<span class="pill pill-green">Restored</span>'
                 : entry.purgedAt
@@ -3676,7 +4434,16 @@ function renderQuarantineTable() {
                   : entry.mode === 'recycle-bin'
                     ? '<span class="pill pill-blue">Windows Recycle Bin</span>'
                     : '<span class="pill pill-yellow">Quarantined</span>';
-              const canPreview = !isClosed && entry.mode === 'quarantine' && entry.quarantinePath && entry.previewable;
+              const scopeBadge = isBackup ? '<span class="pill pill-blue">Backup Drive</span>' : '';
+              const disconnectedBadge = isBackupDisconnected
+                ? '<span class="pill pill-red">Drive Disconnected</span>'
+                : '';
+              const canPreview =
+                !isClosed &&
+                !isBackupDisconnected &&
+                entry.mode === 'quarantine' &&
+                entry.quarantinePath &&
+                entry.previewable;
               const qUrl = canPreview ? previewUrl(entry.quarantinePath) : '';
               const previewCell = canPreview
                 ? entry.mediaType === 'video'
@@ -3687,16 +4454,23 @@ function renderQuarantineTable() {
                 !isClosed && entry.mode === 'quarantine'
                   ? `<div class="inline-controls">
                        <button type="button" class="btn btn-success btn-sm btn-restore-one" data-id="${escapeHtml(entry.id)}">Restore</button>
-                       <button type="button" class="btn btn-danger btn-sm btn-purge-one" data-id="${escapeHtml(entry.id)}" data-path="${escapeHtml(entry.originalPath)}" data-size="${Number(entry.size || 0)}">Purge</button>
+                       <button type="button" class="btn btn-danger btn-sm btn-purge-one" data-id="${escapeHtml(entry.id)}" data-path="${escapeHtml(entry.originalPath)}" data-size="${Number(entry.size || 0)}" data-scope="${isBackup ? 'backup' : 'source'}">Purge</button>
                      </div>`
                   : entry.mode === 'recycle-bin'
                     ? '<span class="muted">Manage in Windows Recycle Bin</span>'
                     : '-';
+              const backupLocationNote =
+                isBackup && entry.quarantinePath && !isClosed
+                  ? `<div class="mirror-subpath mono">Stored in: ${escapeHtml(entry.quarantinePath)}</div>`
+                  : '';
               return `
                 <tr>
                   <td>${previewCell}</td>
-                  <td class="mono break-all">${escapeHtml(entry.originalPath)}</td>
-                  <td>${statusBadge}</td>
+                  <td>
+                    <div class="mono break-all">${escapeHtml(entry.originalPath)}</div>
+                    ${backupLocationNote}
+                  </td>
+                  <td><div class="quarantine-status-stack">${scopeBadge}${disconnectedBadge}${statusBadge}</div></td>
                   <td>${escapeHtml(entry.reason)}</td>
                   <td>${formatBytes(entry.size)}</td>
                   <td>${escapeHtml(formatDate(entry.deletedAt))}</td>
@@ -3718,9 +4492,15 @@ async function loadQuarantine() {
     state.quarantineEntries = data.entries || [];
     state.quarantineStats = data.stats || { activeCount: 0, activeBytes: 0, recycleBinCount: 0 };
     state.quarantineDir = data.quarantineDir || '';
-    document.getElementById('quarantine-dir-label').textContent = state.quarantineDir
-      ? `Quarantine directory: ${state.quarantineDir}`
-      : '';
+    const hasBackupEntries = state.quarantineEntries.some((entry) => entry.scope === 'backup');
+    const dirParts = [];
+    if (state.quarantineDir) {
+      dirParts.push(`PC quarantine directory: ${state.quarantineDir}`);
+    }
+    if (hasBackupEntries) {
+      dirParts.push('Backup Drive quarantine: <backup-root>/.immich-companion-quarantine');
+    }
+    document.getElementById('quarantine-dir-label').textContent = dirParts.join(' · ');
     document.getElementById('nav-badge-quarantine').textContent = String(state.quarantineStats.activeCount);
     renderQuarantineTable();
   } catch (error) {
@@ -3776,6 +4556,10 @@ async function loadAuditLogs(append = false) {
       : '';
 
     const skippedKpiNote = Number(s.skippedCount || 0) > 0 ? ` · ${Number(s.skippedCount).toLocaleString()} skipped` : '';
+    const mirrorDeleteNote =
+      Number(s.backupMirrorDeleteCount || 0) > 0
+        ? ` · ${Number(s.backupMirrorDeleteCount).toLocaleString()} mirror-deleted`
+        : '';
     document.getElementById('audit-kpis').innerHTML = `
       <div class="kpi-card">
         <div class="kpi-label">Total Image Events</div>
@@ -3795,7 +4579,7 @@ async function loadAuditLogs(append = false) {
       <div class="kpi-card">
         <div class="kpi-label">Backed Up Copies</div>
         <div class="kpi-value">${Number(s.backupCopyCount || 0).toLocaleString()}</div>
-        <div class="kpi-sub">${Number(s.skippedCount || 0).toLocaleString()} already present skipped</div>
+        <div class="kpi-sub">${Number(s.skippedCount || 0).toLocaleString()} already present skipped${escapeHtml(mirrorDeleteNote)}</div>
       </div>
     `;
 
@@ -4394,9 +5178,15 @@ function attachEventListeners() {
 
     const purgeOneBtn = event.target.closest('.btn-purge-one');
     if (purgeOneBtn) {
+      const isBackupEntry = purgeOneBtn.dataset.scope === 'backup';
+      const scopeHint = isBackupEntry
+        ? ' from your external backup drive (.immich-companion-quarantine)'
+        : ' from PC Quarantine';
       const confirmed = await openConfirmDialog({
-        title: 'Permanently Delete Quarantined File?',
-        message: `Permanently delete this quarantined file (${formatBytes(purgeOneBtn.dataset.size)}) from disk? This cannot be undone.`,
+        title: isBackupEntry
+          ? 'Permanently Delete Backup Quarantined File?'
+          : 'Permanently Delete Quarantined File?',
+        message: `Permanently delete this quarantined file (${formatBytes(purgeOneBtn.dataset.size)})${scopeHint}? This cannot be undone.`,
         detail: purgeOneBtn.dataset.path || '',
         confirmLabel: 'Permanently Purge',
       });
@@ -4413,6 +5203,15 @@ function attachEventListeners() {
         showToast(error.message);
       } finally {
         purgeOneBtn.disabled = false;
+      }
+      return;
+    }
+
+    const dismissMirrorBtn = event.target.closest('.btn-mirror-dismiss');
+    if (dismissMirrorBtn) {
+      const intentId = dismissMirrorBtn.dataset.intentId || '';
+      if (intentId) {
+        await dismissBackupMirrorIntents({ intentIds: [intentId] }, { triggerElement: dismissMirrorBtn });
       }
     }
   });
@@ -4470,6 +5269,99 @@ function attachEventListeners() {
         const allCbs = [...document.querySelectorAll('.missing-file-cb')];
         selectAll.checked = allCbs.length > 0 && allCbs.every((cb) => cb.checked);
       }
+      return;
+    }
+
+    if (event.target.id === 'mirror-exact-select-all') {
+      const checked = event.target.checked;
+      state.backupMirrorIncludeAllExact = checked;
+      state.backupMirrorExcludedExact.clear();
+      state.backupMirrorIncludedExact.clear();
+      document.querySelectorAll('.mirror-exact-cb:not(:disabled)').forEach((cb) => {
+        cb.checked = checked;
+      });
+      syncMirrorExactSelectAllState();
+      updateBackupMirrorActionButton();
+      return;
+    }
+
+    if (event.target.classList.contains('mirror-exact-cb')) {
+      const intentId = event.target.dataset.intentId || '';
+      const backupPath = event.target.dataset.backupPath || '';
+      const size = Number(event.target.dataset.size || 0);
+      if (state.backupMirrorIncludeAllExact) {
+        if (event.target.checked) {
+          state.backupMirrorExcludedExact.delete(intentId);
+        } else {
+          state.backupMirrorExcludedExact.add(intentId);
+        }
+      } else if (event.target.checked) {
+        state.backupMirrorIncludedExact.set(intentId, { backupPath, size });
+        const availableTotal = Number(
+          state.backupMirrorReport?.summary?.availableExactCount ??
+            state.backupMirrorReport?.summary?.exactMatchCount ??
+            0,
+        );
+        if (availableTotal > 0 && state.backupMirrorIncludedExact.size >= availableTotal) {
+          state.backupMirrorIncludeAllExact = true;
+          state.backupMirrorIncludedExact.clear();
+          state.backupMirrorExcludedExact.clear();
+        }
+      } else {
+        state.backupMirrorIncludedExact.delete(intentId);
+      }
+      syncMirrorExactSelectAllState();
+      updateBackupMirrorActionButton();
+      return;
+    }
+
+    if (event.target.classList.contains('mirror-manual-cb')) {
+      const cb = event.target;
+      const intentId = cb.dataset.intentId || '';
+      const backupPath = cb.dataset.backupPath || '';
+      const sha = cb.dataset.sha || '';
+      const size = Number(cb.dataset.size || 0);
+      const maxDeletable = Number(cb.dataset.maxDeletable || 0);
+      const card = cb.closest('.mirror-manual-card');
+
+      if (!cb.checked) {
+        state.backupMirrorManualSelections.delete(intentId);
+        cb.closest('.mirror-candidate-row')?.classList.remove('is-selected');
+        updateBackupMirrorActionButton();
+        return;
+      }
+
+      for (const [otherIntentId, info] of state.backupMirrorManualSelections.entries()) {
+        if (otherIntentId !== intentId && info.backupPath === backupPath) {
+          cb.checked = false;
+          showToast('That backup copy is already selected under another item.');
+          return;
+        }
+      }
+
+      let selectedForHash = 0;
+      for (const [otherIntentId, info] of state.backupMirrorManualSelections.entries()) {
+        if (otherIntentId !== intentId && info.sha256 === sha) {
+          selectedForHash += 1;
+        }
+      }
+      if (selectedForHash + 1 > maxDeletable) {
+        cb.checked = false;
+        showToast('At least 1 copy must remain on your external backup drive.');
+        return;
+      }
+
+      if (card) {
+        card.querySelectorAll('.mirror-manual-cb').forEach((otherCb) => {
+          if (otherCb !== cb) {
+            otherCb.checked = false;
+            otherCb.closest('.mirror-candidate-row')?.classList.remove('is-selected');
+          }
+        });
+      }
+      state.backupMirrorManualSelections.set(intentId, { backupPath, sha256: sha, size });
+      cb.closest('.mirror-candidate-row')?.classList.add('is-selected');
+      updateBackupMirrorActionButton();
     }
   });
 
@@ -4531,7 +5423,7 @@ function attachEventListeners() {
       const targetText =
         state.bulkDeleteMode === 'recycle-bin'
           ? 'Stopping bulk soft-delete (already moved files stay in Windows Recycle Bin)...'
-          : 'Stopping bulk soft-delete (already moved files stay safely in Quarantine)...';
+          : 'Stopping bulk delete (already moved files stay safely in Quarantine)...';
       showToast(targetText);
     } catch (error) {
       state.bulkDeleteCancelRequested = false;
@@ -4711,18 +5603,66 @@ function attachEventListeners() {
   document.getElementById('btn-refresh-visual').addEventListener('click', loadVisualDuplicates);
   document.getElementById('btn-visual-load-more').addEventListener('click', () => renderVisualGroups({ append: true }));
 
-  document.querySelectorAll('.subtab[data-backup-view]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const target = btn.dataset.backupView;
-      document.querySelectorAll('.subtab[data-backup-view]').forEach((b) => {
-        const active = b === btn;
-        b.classList.toggle('active', active);
-        b.setAttribute('aria-selected', String(active));
-      });
-      document
-        .querySelectorAll('.backup-view')
-        .forEach((v) => v.classList.toggle('active', v.id === `backup-view-${target}`));
+  const backupSubtabs = [...document.querySelectorAll('.subtab[data-backup-view]')];
+  backupSubtabs.forEach((btn) => {
+    btn.addEventListener('click', () => switchBackupView(btn.dataset.backupView));
+  });
+  document.getElementById('backup-subtabs-list')?.addEventListener('keydown', (event) => {
+    const currentIdx = backupSubtabs.indexOf(document.activeElement);
+    if (currentIdx === -1) {
+      return;
+    }
+    let nextIdx = -1;
+    if (event.key === 'ArrowRight') {
+      nextIdx = (currentIdx + 1) % backupSubtabs.length;
+    } else if (event.key === 'ArrowLeft') {
+      nextIdx = (currentIdx - 1 + backupSubtabs.length) % backupSubtabs.length;
+    } else if (event.key === 'Home') {
+      nextIdx = 0;
+    } else if (event.key === 'End') {
+      nextIdx = backupSubtabs.length - 1;
+    }
+    if (nextIdx >= 0) {
+      event.preventDefault();
+      const targetBtn = backupSubtabs[nextIdx];
+      switchBackupView(targetBtn.dataset.backupView);
+      targetBtn.focus();
+    }
+  });
+
+  document.getElementById('btn-apply-backup-mirror')?.addEventListener('click', (event) => {
+    runBackupMirrorPlanAndExecute(event.currentTarget);
+  });
+
+  document.getElementById('btn-mirror-dismiss-all-manual')?.addEventListener('click', async (event) => {
+    const count = Number(state.backupMirrorReport?.summary?.manualReviewCount || 0);
+    if (count === 0) {
+      return;
+    }
+    const triggerEl = event.currentTarget;
+    const confirmed = await openConfirmDialog({
+      title: 'Dismiss All Manual Review Items?',
+      message: `Dismiss all ${count.toLocaleString()} item(s) in Needs Manual Review? Your external backup files will be left untouched.`,
+      confirmLabel: `Dismiss ${count.toLocaleString()} Item(s)`,
+      confirmVariant: 'primary',
+      triggerElement: triggerEl,
     });
+    if (!confirmed) {
+      return;
+    }
+    await dismissBackupMirrorIntents({ dismissAllManual: true }, { triggerElement: triggerEl });
+  });
+
+  document.getElementById('btn-mirror-dismiss-absent')?.addEventListener('click', async (event) => {
+    await dismissBackupMirrorIntents({ dismissAllAbsent: true }, { triggerElement: event.currentTarget });
+  });
+
+  document.getElementById('btn-backup-mirror-exact-load-more')?.addEventListener('click', () => {
+    loadBackupMirrorPlan('append-exact');
+  });
+
+  document.getElementById('btn-backup-mirror-manual-load-more')?.addEventListener('click', () => {
+    loadBackupMirrorPlan('append-manual');
   });
 
   document.getElementById('btn-backup-load-more').addEventListener('click', () => {
@@ -4786,6 +5726,7 @@ function attachEventListeners() {
           showToast(summaryMsg);
         }
         await loadBackupValidation('reset');
+        await loadBackupMirrorPlan('reset');
         loadBadgesOnly();
       }
     } catch (error) {
@@ -4805,10 +5746,34 @@ function attachEventListeners() {
     if (count === 0) {
       return;
     }
+    const activeVisible = state.quarantineEntries.filter(
+      (entry) => !entry.restoredAt && !entry.purgedAt && entry.mode === 'quarantine',
+    );
+    const activePc = activeVisible.filter((entry) => entry.scope !== 'backup');
+    const activeBackup = activeVisible.filter((entry) => entry.scope === 'backup');
+    const pcBytes = activePc.reduce((sum, entry) => sum + Number(entry.size || 0), 0);
+    const backupBytes = activeBackup.reduce((sum, entry) => sum + Number(entry.size || 0), 0);
+    const breakdownLines = [];
+    if (activePc.length > 0 && state.quarantineDir) {
+      breakdownLines.push(
+        `PC Quarantine (${activePc.length} file(s), ${formatBytes(pcBytes)}): ${state.quarantineDir}`,
+      );
+    } else if (state.quarantineDir && activeBackup.length === 0) {
+      breakdownLines.push(`Quarantine folder: ${state.quarantineDir}`);
+    }
+    if (activeBackup.length > 0) {
+      breakdownLines.push(
+        `External Backup Drive (${activeBackup.length} file(s), ${formatBytes(backupBytes)}): <backup-root>/.immich-companion-quarantine`,
+      );
+    }
+    const scopeWarning =
+      activeBackup.length > 0
+        ? ` This includes ${activeBackup.length} file(s) (${formatBytes(backupBytes)}) on your External Backup Drive.`
+        : '';
     const confirmed = await openConfirmDialog({
       title: 'Permanently Purge All Quarantined Files?',
-      message: `Permanently delete ALL ${count} active quarantined file(s) (${formatBytes(bytes)}) from disk? This cannot be undone.`,
-      detail: state.quarantineDir ? `Quarantine folder: ${state.quarantineDir}` : '',
+      message: `Permanently delete ALL ${count} active quarantined file(s) (${formatBytes(bytes)}) from disk?${scopeWarning} This cannot be undone.`,
+      detail: breakdownLines.join('\n'),
       confirmLabel: `Purge ${count} File(s)`,
     });
     if (!confirmed) {
