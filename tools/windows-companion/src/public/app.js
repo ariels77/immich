@@ -52,6 +52,7 @@ function saveExactPageSize(size) {
 
 const state = {
   activeTab: 'overview',
+  exactView: 'groups',
   config: null,
   meta: null,
   exactGroups: [],
@@ -66,6 +67,30 @@ const state = {
   exactRequestSeq: 0,
   exactSearchTimer: null,
   exactSelections: new Map(),
+  foldersData: [],
+  foldersSummary: null,
+  foldersPairs: [],
+  foldersOffset: 0,
+  foldersLimit: 50,
+  foldersLoading: false,
+  foldersError: null,
+  foldersRequestSeq: 0,
+  foldersSearchTimer: null,
+  pairsOffset: 0,
+  pairsLimit: 50,
+  pairsLoading: false,
+  pairsRequestSeq: 0,
+  pairsSearchTimer: null,
+  bulkDeletePollTimer: null,
+  bulkDeletePollingActive: false,
+  bulkDeletePollSeq: 0,
+  bulkDeletePollFailures: 0,
+  bulkDeleteRunning: false,
+  bulkDeleteCancelRequested: false,
+  bulkDeleteCancelHadFocus: false,
+  bulkDeleteMode: 'quarantine',
+  bulkDeletePlanning: false,
+  lastHandledDeleteJobFinishedAt: null,
   visualGroups: [],
   visualPageSize: 50,
   visualRenderedCount: 0,
@@ -230,6 +255,8 @@ function showToast(message, actionLabel = null, onAction = null) {
 
   const actionsWrap = document.createElement('div');
   actionsWrap.className = 'toast-actions';
+  const ttl = actionLabel ? 12000 : 7000;
+  let dismissTimer = setTimeout(() => toast.remove(), ttl);
 
   if (actionLabel && onAction) {
     const button = document.createElement('button');
@@ -237,13 +264,21 @@ function showToast(message, actionLabel = null, onAction = null) {
     button.className = 'btn btn-secondary btn-sm toast-action-btn';
     button.textContent = actionLabel;
     button.addEventListener('click', async () => {
+      if (dismissTimer) {
+        clearTimeout(dismissTimer);
+        dismissTimer = null;
+      }
+      const prevText = button.textContent;
       button.disabled = true;
+      button.textContent = /undo|restore/i.test(actionLabel) ? 'Restoring…' : 'Working…';
       try {
         await onAction();
+        toast.remove();
       } catch (error) {
         showToast(error?.message || 'Action failed');
-      } finally {
-        toast.remove();
+        button.disabled = false;
+        button.textContent = prevText;
+        dismissTimer = setTimeout(() => toast.remove(), 8000);
       }
     });
     actionsWrap.appendChild(button);
@@ -254,25 +289,47 @@ function showToast(message, actionLabel = null, onAction = null) {
   dismissBtn.className = 'btn btn-ghost btn-xs';
   dismissBtn.setAttribute('aria-label', 'Dismiss notification');
   dismissBtn.textContent = '✕';
-  dismissBtn.addEventListener('click', () => toast.remove());
+  dismissBtn.addEventListener('click', () => {
+    if (dismissTimer) {
+      clearTimeout(dismissTimer);
+      dismissTimer = null;
+    }
+    toast.remove();
+  });
   actionsWrap.appendChild(dismissBtn);
 
   toast.appendChild(actionsWrap);
   container.appendChild(toast);
-  const ttl = actionLabel ? 12000 : 7000;
-  setTimeout(() => toast.remove(), ttl);
 }
 
-function openConfirmDialog({ title, message, detail = '', confirmLabel = 'Confirm', confirmVariant = 'danger' }) {
+function openConfirmDialog({
+  title,
+  message,
+  warning = '',
+  detail = '',
+  confirmLabel = 'Confirm',
+  confirmVariant = 'danger',
+  triggerElement = null,
+}) {
   const modal = document.getElementById('confirm-modal');
   const titleEl = document.getElementById('confirm-modal-title');
+  const warningEl = document.getElementById('confirm-modal-warning');
   const msgEl = document.getElementById('confirm-modal-message');
   const detailEl = document.getElementById('confirm-modal-detail');
   const okBtn = document.getElementById('confirm-modal-ok');
   const cancelBtn = document.getElementById('confirm-modal-cancel');
 
-  state.lastFocusedElement = document.activeElement;
+  state.lastFocusedElement = triggerElement || document.activeElement;
   titleEl.textContent = title;
+  if (warningEl) {
+    if (warning) {
+      warningEl.textContent = warning;
+      warningEl.classList.remove('hidden');
+    } else {
+      warningEl.textContent = '';
+      warningEl.classList.add('hidden');
+    }
+  }
   msgEl.textContent = message;
   if (detail) {
     detailEl.textContent = detail;
@@ -847,6 +904,30 @@ function copyTextToClipboard(text) {
   showToast(text);
 }
 
+function switchExactView(viewName, { load = true } = {}) {
+  const nextView = viewName === 'folders' || viewName === 'pairs' ? viewName : 'groups';
+  state.exactView = nextView;
+  document.querySelectorAll('.exact-subtab').forEach((btn) => {
+    const active = btn.dataset.exactView === nextView;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
+    btn.setAttribute('tabindex', active ? '0' : '-1');
+  });
+  document.querySelectorAll('.exact-view').forEach((panel) => {
+    panel.classList.toggle('active', panel.id === `exact-view-${nextView}`);
+  });
+  const isGroupsView = nextView === 'groups';
+  document.getElementById('btn-soft-delete-all-suggested')?.classList.toggle('hidden', !isGroupsView);
+  document.getElementById('btn-bulk-clean-matching')?.classList.toggle('hidden', !isGroupsView);
+  if (load && state.activeTab === 'exact-duplicates') {
+    if (nextView === 'groups') {
+      loadExactDuplicates(false);
+    } else {
+      loadDuplicateFolders(false);
+    }
+  }
+}
+
 function switchTab(tabName) {
   const tabChanged = state.activeTab !== tabName;
   state.activeTab = tabName;
@@ -869,7 +950,12 @@ function switchTab(tabName) {
   if (tabName === 'overview') {
     loadOverview();
   } else if (tabName === 'exact-duplicates') {
-    loadExactDuplicates(false);
+    if (state.exactView === 'groups') {
+      loadExactDuplicates(false);
+      loadDuplicateFolders(false, { silent: true });
+    } else {
+      loadDuplicateFolders(false);
+    }
   } else if (tabName === 'visual-duplicates') {
     loadVisualDuplicates();
   } else if (tabName === 'backup') {
@@ -939,6 +1025,7 @@ function updateScanButtonsState() {
   if (btnResume) {
     btnResume.disabled = busy;
   }
+  syncBulkDeleteButtonsDisabled();
 }
 
 function renderScanStats(parts) {
@@ -1317,6 +1404,220 @@ function startCopyPolling() {
   }, 500);
 }
 
+function showBulkDeleteCompletionToast(job) {
+  if (!job) {
+    return;
+  }
+  if (job.error) {
+    showToast(`Bulk soft-delete failed: ${job.error}`);
+    return;
+  }
+  const result = job.result;
+  if (!result) {
+    return;
+  }
+  const count = Number(result.deletedCount || 0);
+  const errCount = Number(result.errorCount || 0);
+  const cancelNote = result.cancelled ? ' (cancelled early)' : '';
+  const immichNote = result.immichScanTriggered
+    ? ' & triggered Immich scan'
+    : result.immichScanError
+      ? ` (Immich rescan failed: ${result.immichScanError})`
+      : '';
+  const targetLabel = result.mode === 'recycle-bin' ? 'Recycle Bin' : 'Quarantine';
+  const msg =
+    errCount > 0
+      ? `Bulk soft-deleted ${count.toLocaleString()} file(s), ${errCount.toLocaleString()} error(s)${cancelNote}${immichNote}`
+      : `Bulk soft-deleted ${count.toLocaleString()} file(s) to ${targetLabel}${cancelNote}${immichNote}.`;
+
+  if (result.mode === 'quarantine' && count > 0 && result.batchId) {
+    showToast(msg, 'Undo Batch', async () => {
+      const res = await api('/api/quarantine/restore-batch', {
+        method: 'POST',
+        body: JSON.stringify({ batchId: result.batchId }),
+      });
+      for (const item of res.restored || []) {
+        state.visualDeletedPaths.delete(item.originalPath);
+      }
+      const errNote = res.errors?.length ? `, ${res.errors.length} error(s)${formatErrorDetails(res.errors)}` : '';
+      showToast(`Restored ${res.restored.length.toLocaleString()} file(s) to original paths${errNote}`);
+      refreshActiveTab();
+    });
+  } else {
+    showToast(msg);
+  }
+}
+
+function syncBulkDeleteButtonsDisabled() {
+  const busy = state.bulkDeleteRunning || state.bulkDeletePlanning || state.exactDeleting;
+  const bulkMatchBtn = document.getElementById('btn-bulk-clean-matching');
+  if (bulkMatchBtn) {
+    const filteredGroups = Number(state.exactSummary?.filteredGroups || 0);
+    bulkMatchBtn.disabled = busy || state.exactLoading || state.isScanning || filteredGroups === 0;
+  }
+  document.querySelectorAll('.btn-clean-folder, .btn-clean-pair').forEach((btn) => {
+    btn.disabled = busy || state.isScanning;
+  });
+  updateBulkExactButton();
+  setExactResolveButtonsDisabled(state.exactDeleting || state.bulkDeleteRunning);
+}
+
+function stopBulkDeletePolling() {
+  if (state.bulkDeletePollTimer) {
+    clearTimeout(state.bulkDeletePollTimer);
+    state.bulkDeletePollTimer = null;
+  }
+  state.bulkDeletePollingActive = false;
+  state.bulkDeletePollSeq += 1;
+  state.bulkDeletePollFailures = 0;
+}
+
+function updateBulkDeleteBanner(activeDeleteJob) {
+  const banner = document.getElementById('bulk-delete-banner');
+  const titleEl = document.getElementById('bulk-delete-banner-title');
+  const progressBar = document.getElementById('bulk-delete-progress-bar');
+  const detailEl = document.getElementById('bulk-delete-banner-detail');
+  const cancelBtn = document.getElementById('btn-cancel-bulk-delete');
+  if (!banner) {
+    return;
+  }
+
+  if (!activeDeleteJob || !activeDeleteJob.running) {
+    const bannerHadFocus = banner.contains(document.activeElement) || state.bulkDeleteCancelHadFocus;
+    const wasRunning = state.bulkDeleteRunning;
+    state.bulkDeleteRunning = false;
+    state.bulkDeleteCancelRequested = false;
+    state.bulkDeleteCancelHadFocus = false;
+    banner.classList.add('hidden');
+    banner.classList.remove('scan-banner-paused');
+    if (cancelBtn) {
+      cancelBtn.disabled = false;
+      cancelBtn.textContent = 'Cancel';
+    }
+    stopBulkDeletePolling();
+    syncBulkDeleteButtonsDisabled();
+    if (bannerHadFocus) {
+      const stableTarget =
+        state.activeTab === 'exact-duplicates' ? document.querySelector('.exact-subtab.active') : null;
+      moveFocusToActiveTabFallback(stableTarget);
+    }
+    if (
+      wasRunning &&
+      activeDeleteJob?.finishedAt &&
+      activeDeleteJob.finishedAt !== state.lastHandledDeleteJobFinishedAt
+    ) {
+      state.lastHandledDeleteJobFinishedAt = activeDeleteJob.finishedAt;
+      showBulkDeleteCompletionToast(activeDeleteJob);
+      refreshActiveTab();
+    }
+    return;
+  }
+
+  state.bulkDeleteRunning = true;
+  state.bulkDeleteMode = activeDeleteJob.mode || state.config?.softDeleteMode || 'quarantine';
+  banner.classList.remove('hidden');
+  banner.classList.remove('scan-banner-paused');
+  const p = activeDeleteJob.progress || {};
+  const processed = Number(p.processedFiles || 0);
+  const total = Math.max(1, Number(p.totalFiles || activeDeleteJob.totalFiles || 1));
+  const deleted = Number(p.deletedFiles || 0);
+  const errors = Number(p.errorCount || 0);
+  const completedBytes = Number(p.completedBytes || 0);
+  const totalBytes = Number(activeDeleteJob.totalBytes || 0);
+  const pct = Math.min(100, Math.round((processed / total) * 100));
+
+  if (progressBar) {
+    progressBar.max = total;
+    progressBar.value = Math.min(total, processed);
+  }
+  const errSuffix = errors > 0 ? `, ${errors.toLocaleString()} errors` : '';
+  titleEl.textContent = activeDeleteJob.cancelling
+    ? `Stopping bulk soft-delete… (${deleted.toLocaleString()} / ${total.toLocaleString()} moved)`
+    : `Bulk soft-deleting duplicates (${pct}% · ${processed.toLocaleString()} / ${total.toLocaleString()} files · ${formatBytes(completedBytes)} / ${formatBytes(totalBytes)}${errSuffix})`;
+  const detailText = p.currentFile ? splitFilePath(p.currentFile).name : activeDeleteJob.summaryLabel || '';
+  detailEl.textContent = detailText;
+  detailEl.title = p.currentFile || activeDeleteJob.summaryLabel || '';
+  if (cancelBtn) {
+    cancelBtn.disabled = Boolean(activeDeleteJob.cancelling || state.bulkDeleteCancelRequested);
+    cancelBtn.textContent = activeDeleteJob.cancelling || state.bulkDeleteCancelRequested ? 'Stopping…' : 'Cancel';
+  }
+  syncBulkDeleteButtonsDisabled();
+}
+
+function startBulkDeletePolling() {
+  if (state.bulkDeletePollingActive) {
+    return;
+  }
+  state.bulkDeletePollingActive = true;
+  state.bulkDeletePollFailures = 0;
+  const pollSeq = ++state.bulkDeletePollSeq;
+
+  const scheduleNext = (delayMs) => {
+    if (!state.bulkDeletePollingActive || pollSeq !== state.bulkDeletePollSeq) {
+      return;
+    }
+    state.bulkDeletePollTimer = setTimeout(tick, delayMs);
+  };
+
+  const tick = async () => {
+    state.bulkDeletePollTimer = null;
+    if (!state.bulkDeletePollingActive || pollSeq !== state.bulkDeletePollSeq) {
+      return;
+    }
+    try {
+      const data = await api('/api/soft-delete/status');
+      if (!state.bulkDeletePollingActive || pollSeq !== state.bulkDeletePollSeq) {
+        return;
+      }
+      state.bulkDeletePollFailures = 0;
+      updateBulkDeleteBanner(data.activeDeleteJob);
+      if (data.activeDeleteJob?.running && state.bulkDeletePollingActive && pollSeq === state.bulkDeletePollSeq) {
+        scheduleNext(350);
+      }
+    } catch {
+      if (!state.bulkDeletePollingActive || pollSeq !== state.bulkDeletePollSeq) {
+        return;
+      }
+      state.bulkDeletePollFailures += 1;
+      const banner = document.getElementById('bulk-delete-banner');
+      const detailEl = document.getElementById('bulk-delete-banner-detail');
+      const cancelBtn = document.getElementById('btn-cancel-bulk-delete');
+      if (state.bulkDeletePollFailures >= 5) {
+        const bannerHadFocus = Boolean(banner?.contains(document.activeElement) || state.bulkDeleteCancelHadFocus);
+        stopBulkDeletePolling();
+        state.bulkDeleteRunning = false;
+        state.bulkDeleteCancelRequested = false;
+        state.bulkDeleteCancelHadFocus = false;
+        if (banner) {
+          banner.classList.add('hidden');
+          banner.classList.remove('scan-banner-paused');
+        }
+        if (cancelBtn) {
+          cancelBtn.disabled = false;
+          cancelBtn.textContent = 'Cancel';
+        }
+        syncBulkDeleteButtonsDisabled();
+        if (bannerHadFocus) {
+          const stableTarget =
+            state.activeTab === 'exact-duplicates' ? document.querySelector('.exact-subtab.active') : null;
+          moveFocusToActiveTabFallback(stableTarget);
+        }
+        showToast('Lost connection to companion server while polling bulk soft-delete progress.');
+        return;
+      }
+      if (state.bulkDeletePollFailures >= 2 && banner) {
+        banner.classList.add('scan-banner-paused');
+        if (detailEl) {
+          detailEl.textContent = 'Connection lost — retrying…';
+        }
+      }
+      scheduleNext(state.bulkDeletePollFailures >= 2 ? 1000 : 600);
+    }
+  };
+
+  scheduleNext(250);
+}
+
 async function triggerScan(scope, { resume = false } = {}) {
   if (state.scanStarting || state.isScanning) {
     return;
@@ -1446,6 +1747,12 @@ async function loadOverview() {
       updateCopyBanner(overview.activeCopyJob);
       if (overview.activeCopyJob?.running) {
         startCopyPolling();
+      }
+    }
+    if (!state.bulkDeletePollingActive) {
+      updateBulkDeleteBanner(overview.activeDeleteJob);
+      if (overview.activeDeleteJob?.running) {
+        startBulkDeletePolling();
       }
     }
 
@@ -1653,6 +1960,23 @@ function getBulkExactSelectionStats() {
 
 function updateBulkExactButton() {
   const btn = document.getElementById('btn-soft-delete-all-suggested');
+  const bulkMatchBtn = document.getElementById('btn-bulk-clean-matching');
+  if (bulkMatchBtn) {
+    const filteredGroups = Number(state.exactSummary?.filteredGroups || 0);
+    bulkMatchBtn.disabled =
+      state.bulkDeleteRunning ||
+      state.bulkDeletePlanning ||
+      state.exactDeleting ||
+      state.exactLoading ||
+      state.isScanning ||
+      filteredGroups === 0;
+    if (!state.bulkDeletePlanning) {
+      bulkMatchBtn.textContent =
+        filteredGroups > 0
+          ? `Bulk Clean All ${filteredGroups.toLocaleString()} Matching…`
+          : 'Bulk Clean All Matching…';
+    }
+  }
   if (!btn) {
     return;
   }
@@ -1666,7 +1990,7 @@ function updateBulkExactButton() {
   const { paths, totalBytes } = getBulkExactSelectionStats();
   const filteredGroups = Number(state.exactSummary?.filteredGroups || 0);
   const isPaginated = filteredGroups > state.exactGroups.length;
-  btn.disabled = state.exactLoading || paths.length === 0;
+  btn.disabled = state.exactLoading || state.bulkDeleteRunning || state.bulkDeletePlanning || paths.length === 0;
   btn.textContent =
     paths.length > 0
       ? isPaginated
@@ -1727,7 +2051,7 @@ function updateExactPaginationControls() {
   const hasMore = Boolean(summary?.hasMore && remaining > 0);
   pagination.classList.toggle('hidden', !hasMore);
   if (loadMoreBtn) {
-    loadMoreBtn.disabled = state.exactLoading || state.exactDeleting;
+    loadMoreBtn.disabled = state.exactLoading || state.exactDeleting || state.bulkDeleteRunning;
     const nextBatch = Math.min(state.exactLimit, remaining);
     loadMoreBtn.textContent = state.exactLoading
       ? 'Loading…'
@@ -1746,7 +2070,7 @@ function focusFirstAppendedGroup(container, firstNewSelector, fallbackId) {
 }
 
 async function loadExactDuplicates(append = false) {
-  if (append && (state.exactLoading || state.exactDeleting)) {
+  if (append && (state.exactLoading || state.exactDeleting || state.bulkDeleteRunning)) {
     return;
   }
   if (!append) {
@@ -1780,6 +2104,7 @@ async function loadExactDuplicates(append = false) {
     mediaType: document.getElementById('exact-media-type').value,
     onlyWithPreferred: String(document.getElementById('exact-only-preferred').checked),
     onlyCrossFolder: String(document.getElementById('exact-only-cross').checked),
+    onlySameFolderCopyNames: String(Boolean(document.getElementById('exact-only-copy-names')?.checked)),
     limit: String(state.exactLimit),
     offset: String(nextOffset),
   });
@@ -1839,11 +2164,620 @@ async function loadExactDuplicates(append = false) {
   } finally {
     if (reqId === state.exactRequestSeq) {
       state.exactLoading = false;
-      if (refreshBtn) {
+      if (refreshBtn && !state.foldersLoading) {
         refreshBtn.disabled = false;
       }
       updateBulkExactButton();
       updateExactPaginationControls();
+    }
+  }
+}
+
+function updateFoldersPaginationControls() {
+  const pagination = document.getElementById('folders-pagination');
+  const loadMoreBtn = document.getElementById('btn-folders-load-more');
+  if (!pagination) {
+    return;
+  }
+  const summary = state.foldersSummary;
+  const remaining = summary ? Math.max(0, Number(summary.filteredFolders || 0) - state.foldersOffset) : 0;
+  const hasMore = Boolean(summary?.hasMore && remaining > 0);
+  pagination.classList.toggle('hidden', !hasMore);
+  if (loadMoreBtn) {
+    loadMoreBtn.disabled = state.foldersLoading || state.bulkDeleteRunning;
+    const nextBatch = Math.min(state.foldersLimit, remaining);
+    loadMoreBtn.textContent = state.foldersLoading
+      ? 'Loading…'
+      : `Load ${nextBatch.toLocaleString()} More (${remaining.toLocaleString()} remaining)`;
+  }
+}
+
+function renderDuplicateFolderCardHtml(folder) {
+  const busy = state.bulkDeleteRunning || state.bulkDeletePlanning || state.exactDeleting || state.isScanning;
+  const hasPreferred = Boolean(folder.isPreferred || folder.containsPreferred);
+  const statusPill = folder.isFullyRedundant
+    ? '<span class="pill pill-green">100% Redundant</span>'
+    : `<span class="pill pill-blue">${folder.duplicatePercent}% Duplicated · ${folder.uniqueFiles.toLocaleString()} unique kept</span>`;
+  const prefPill = folder.isPreferred
+    ? `<span class="pill pill-yellow">Preferred Folder #${Number(folder.preferredRank)}</span>`
+    : folder.containsPreferred
+      ? '<span class="pill pill-yellow">Contains Preferred Folder</span>'
+      : '';
+  const treePill =
+    folder.includeSubtrees && folder.subfolderCount > 1
+      ? `<span class="pill pill-blue">${folder.subfolderCount.toLocaleString()} folders in tree</span>`
+      : '';
+  const counterpartsText =
+    folder.topCounterpartFolders.length > 0
+      ? folder.topCounterpartFolders
+          .map(
+            (item) =>
+              `${escapeHtml(item.folderPath)} (${item.sharedCount.toLocaleString()}${item.isPreferred ? ', Preferred' : ''})`,
+          )
+          .join(' · ')
+      : '';
+  const sampleStrip =
+    state.exactShowPreviews && folder.sampleFiles.length > 0
+      ? `<div class="folder-sample-strip">${folder.sampleFiles
+          .map((sample) => {
+            const pUrl = previewUrl(sample.path);
+            if (sample.previewable && sample.mediaType === 'video') {
+              return `<button type="button" class="folder-sample-thumb" data-preview-url="${escapeHtml(pUrl)}" data-preview-title="${escapeHtml(sample.path)}" data-preview-video="true" aria-label="Preview video ${escapeHtml(sample.fileName)}">▶ VID</button>`;
+            }
+            if (sample.previewable) {
+              return `<button type="button" class="folder-sample-thumb" data-preview-url="${escapeHtml(pUrl)}" data-preview-title="${escapeHtml(sample.path)}" data-preview-video="false" aria-label="Preview ${escapeHtml(sample.fileName)}"><img src="${escapeHtml(pUrl)}" loading="lazy" decoding="async" alt="${escapeHtml(sample.fileName)}" /></button>`;
+            }
+            const extMatch = /\.([^.]+)$/.exec(sample.fileName || '');
+            const extLabel = extMatch ? extMatch[1].toUpperCase().slice(0, 6) : 'FILE';
+            return `<span class="folder-sample-thumb" title="${escapeHtml(sample.fileName)}">${escapeHtml(extLabel)}</span>`;
+          })
+          .join('')}</div>`
+      : '';
+  const dupWord = folder.duplicateFiles === 1 ? 'Duplicate' : 'Duplicates';
+  const actionLabel = folder.isFullyRedundant
+    ? `Soft-Delete All ${folder.duplicateFiles.toLocaleString()} ${dupWord} (${formatBytes(folder.duplicateBytes)})`
+    : `Soft-Delete ${folder.duplicateFiles.toLocaleString()} ${dupWord} · Keep ${folder.uniqueFiles.toLocaleString()} Unique`;
+  const cardStateClass = hasPreferred ? 'has-preferred' : folder.isFullyRedundant ? 'redundant' : '';
+
+  return `
+    <div class="folder-dup-card ${cardStateClass}" data-folder-path="${escapeHtml(folder.folderPath)}">
+      <div class="folder-dup-head">
+        <div class="folder-dup-title">
+          <div class="folder-dup-path mono">${escapeHtml(folder.folderPath)}</div>
+          <div class="dup-pills">
+            ${statusPill}
+            ${prefPill}
+            ${treePill}
+          </div>
+          <div class="muted">
+            ${folder.duplicateFiles.toLocaleString()} of ${folder.totalFiles.toLocaleString()} files duplicated · ${formatBytes(folder.duplicateBytes)} reclaimable
+          </div>
+          ${counterpartsText ? `<div class="folder-dup-counterparts">Copies also exist in: ${counterpartsText}</div>` : ''}
+        </div>
+        <button type="button" class="btn btn-danger btn-sm btn-clean-folder" data-folder-path="${escapeHtml(folder.folderPath)}" data-include-subtrees="${folder.includeSubtrees ? 'true' : 'false'}" ${busy ? 'disabled' : ''}>
+          ${actionLabel}
+        </button>
+      </div>
+      ${sampleStrip}
+    </div>
+  `;
+}
+
+function renderDuplicateFolders({ append = false, newFolders = [] } = {}) {
+  const container = document.getElementById('folders-list');
+  if (!container) {
+    return;
+  }
+  if (state.foldersData.length === 0) {
+    const onlyRedundant = Boolean(document.getElementById('folders-only-redundant')?.checked);
+    const total = Number(state.foldersSummary?.totalFoldersWithDuplicates || 0);
+    if (total > 0 && onlyRedundant) {
+      container.innerHTML = `<div class="card empty-state">
+        <div>No 100% redundant folders match your filters. Uncheck "100% redundant only" to see partially duplicated folders.</div>
+        <div class="empty-state-actions">
+          <button type="button" class="btn btn-secondary btn-sm btn-clear-folder-filters">Clear Filters</button>
+        </div>
+      </div>`;
+    } else if (total > 0) {
+      container.innerHTML = `<div class="card empty-state">
+        <div>0 of ${total.toLocaleString()} duplicate folder(s) match your search filter.</div>
+        <div class="empty-state-actions">
+          <button type="button" class="btn btn-secondary btn-sm btn-clear-folder-filters">Clear Filters</button>
+        </div>
+      </div>`;
+    } else {
+      container.innerHTML =
+        '<div class="card empty-state">No folders with cross-folder duplicates found. Files duplicated only inside the same folder can be cleaned with "Same-folder copy names" under Individual Groups.</div>';
+    }
+    return;
+  }
+  if (append) {
+    if (newFolders.length > 0) {
+      container.insertAdjacentHTML('beforeend', newFolders.map(renderDuplicateFolderCardHtml).join(''));
+    }
+    return;
+  }
+  container.innerHTML = state.foldersData.map(renderDuplicateFolderCardHtml).join('');
+}
+
+function updatePairsPaginationControls() {
+  const pagination = document.getElementById('pairs-pagination');
+  const loadMoreBtn = document.getElementById('btn-pairs-load-more');
+  if (!pagination) {
+    return;
+  }
+  const summary = state.foldersSummary;
+  const filteredTotal = Number(summary?.filteredPairs ?? summary?.totalPairs ?? 0);
+  const remaining = summary ? Math.max(0, filteredTotal - state.pairsOffset) : 0;
+  const hasMore = Boolean(summary?.hasMorePairs && remaining > 0);
+  pagination.classList.toggle('hidden', !hasMore);
+  if (loadMoreBtn) {
+    loadMoreBtn.disabled = state.pairsLoading || state.foldersLoading || state.bulkDeleteRunning;
+    const nextBatch = Math.min(state.pairsLimit, remaining);
+    loadMoreBtn.textContent =
+      state.pairsLoading || state.foldersLoading
+        ? 'Loading…'
+        : `Load ${nextBatch.toLocaleString()} More (${remaining.toLocaleString()} remaining)`;
+  }
+}
+
+function getPairKey(pair) {
+  return JSON.stringify([pair.folderA, pair.folderB]);
+}
+
+function renderFolderPairCardHtml(pair) {
+  const busy = state.bulkDeleteRunning || state.bulkDeletePlanning || state.exactDeleting || state.isScanning;
+  return `
+    <div class="folder-dup-card" data-pair-key="${escapeHtml(getPairKey(pair))}">
+      <div class="folder-dup-head">
+        <strong>${pair.sharedUniqueHashes.toLocaleString()} shared identical file(s)</strong>
+        <span class="muted">${formatBytes(Math.max(pair.bytesInA, pair.bytesInB))} overlapping</span>
+      </div>
+      <div class="folder-pair-grid">
+        <div class="folder-pair-side">
+          <div class="dup-pills">
+            <span class="pill pill-green">Folder A</span>
+            ${pair.folderAIsPreferred ? `<span class="pill pill-blue">Preferred #${Number(pair.folderAPreferredRank)}</span>` : ''}
+          </div>
+          <div class="folder-dup-path mono">${escapeHtml(pair.folderA)}</div>
+          <div class="muted">${pair.filesInA.toLocaleString()} shared copy(ies) (${formatBytes(pair.bytesInA)}) · ${pair.folderATotalFiles.toLocaleString()} total files</div>
+        </div>
+        <div class="folder-pair-side">
+          <div class="dup-pills">
+            <span class="pill pill-blue">Folder B</span>
+            ${pair.folderBIsPreferred ? `<span class="pill pill-blue">Preferred #${Number(pair.folderBPreferredRank)}</span>` : ''}
+          </div>
+          <div class="folder-dup-path mono">${escapeHtml(pair.folderB)}</div>
+          <div class="muted">${pair.filesInB.toLocaleString()} shared copy(ies) (${formatBytes(pair.bytesInB)}) · ${pair.folderBTotalFiles.toLocaleString()} total files</div>
+        </div>
+      </div>
+      <div class="folder-pair-actions">
+        <button type="button" class="btn btn-danger btn-sm btn-clean-pair" data-keep-folder="${escapeHtml(pair.folderA)}" data-delete-folder="${escapeHtml(pair.folderB)}" ${busy ? 'disabled' : ''}>
+          Keep A · Soft-Delete ${pair.filesInB.toLocaleString()} Shared in B (${formatBytes(pair.bytesInB)})
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm btn-clean-pair" data-keep-folder="${escapeHtml(pair.folderB)}" data-delete-folder="${escapeHtml(pair.folderA)}" ${busy ? 'disabled' : ''}>
+          Keep B · Soft-Delete ${pair.filesInA.toLocaleString()} Shared in A (${formatBytes(pair.bytesInA)})
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderFolderPairs({ append = false, newPairs = [] } = {}) {
+  const container = document.getElementById('pairs-list');
+  const summaryBar = document.getElementById('pairs-summary-bar');
+  if (!container) {
+    return;
+  }
+  const totalPairs = Number(state.foldersSummary?.totalPairs || 0);
+  const filteredPairs = Number(state.foldersSummary?.filteredPairs ?? totalPairs);
+  const isFiltered = filteredPairs !== totalPairs;
+  if (summaryBar) {
+    if (totalPairs === 0) {
+      summaryBar.textContent = 'No overlapping folder pairs found.';
+    } else if (isFiltered) {
+      summaryBar.textContent = `Showing ${state.foldersPairs.length.toLocaleString()} of ${filteredPairs.toLocaleString()} matching overlapping folder pair(s) (${totalPairs.toLocaleString()} total) ranked by shared bytes`;
+    } else {
+      summaryBar.textContent = `Showing ${state.foldersPairs.length.toLocaleString()} of ${totalPairs.toLocaleString()} overlapping folder pair(s) ranked by shared bytes`;
+    }
+  }
+  if (state.foldersPairs.length === 0) {
+    if (totalPairs > 0) {
+      container.innerHTML = `<div class="card empty-state">
+        <div>0 of ${totalPairs.toLocaleString()} overlapping folder pair(s) match your search filter.</div>
+        <div class="empty-state-actions">
+          <button type="button" class="btn btn-secondary btn-sm btn-clear-pair-filters">Clear Filter</button>
+        </div>
+      </div>`;
+    } else {
+      container.innerHTML =
+        '<div class="card empty-state">No overlapping folder pairs found across your indexed PC folders.</div>';
+    }
+    return;
+  }
+  if (append) {
+    if (newPairs.length > 0) {
+      container.insertAdjacentHTML('beforeend', newPairs.map(renderFolderPairCardHtml).join(''));
+    }
+    return;
+  }
+  container.innerHTML = state.foldersPairs.map(renderFolderPairCardHtml).join('');
+}
+
+async function loadFolderPairs(append = false) {
+  if (append && (state.pairsLoading || state.foldersLoading || state.bulkDeleteRunning)) {
+    return;
+  }
+  if (!append) {
+    clearTimeout(state.pairsSearchTimer);
+    state.foldersPairs = [];
+    state.pairsOffset = 0;
+  }
+  const reqId = ++state.pairsRequestSeq;
+  const nextOffset = append ? state.pairsOffset : 0;
+  const paginationEl = document.getElementById('pairs-pagination');
+  const paginationHadFocus = append && Boolean(paginationEl && paginationEl.contains(document.activeElement));
+  state.pairsLoading = true;
+  updatePairsPaginationControls();
+
+  if (!append) {
+    const sumEl = document.getElementById('pairs-summary-bar');
+    const listEl = document.getElementById('pairs-list');
+    if (sumEl) {
+      sumEl.textContent = 'Analyzing overlapping folder pairs...';
+    }
+    if (listEl) {
+      listEl.innerHTML = '<div class="card empty-state">Analyzing overlapping folder pairs...</div>';
+    }
+  }
+
+  const params = new URLSearchParams({
+    pairSearch: (document.getElementById('pairs-search')?.value || '').trim(),
+    pairLimit: String(state.pairsLimit),
+    pairOffset: String(nextOffset),
+    limit: '1',
+    offset: '0',
+  });
+
+  try {
+    const data = await api(`/api/duplicates/folders?${params.toString()}`);
+    if (reqId !== state.pairsRequestSeq) {
+      return;
+    }
+    const newPairs = Array.isArray(data.pairs) ? data.pairs : [];
+    state.pairsOffset = nextOffset + newPairs.length;
+    state.foldersSummary = {
+      ...(state.foldersSummary || data.summary),
+      totalPairs: data.summary.totalPairs,
+      filteredPairs: data.summary.filteredPairs,
+      pairOffset: data.summary.pairOffset,
+      pairLimit: data.summary.pairLimit,
+      hasMorePairs: data.summary.hasMorePairs,
+    };
+
+    const pairsBadge = document.getElementById('exact-pairs-badge');
+    if (pairsBadge) {
+      pairsBadge.textContent = String(data.summary.totalPairs ?? 0);
+    }
+
+    let firstAppendedKey = null;
+    if (append) {
+      const existing = new Set(state.foldersPairs.map(getPairKey));
+      const uniqueNew = newPairs.filter((p) => !existing.has(getPairKey(p)));
+      firstAppendedKey = uniqueNew[0] ? getPairKey(uniqueNew[0]) : null;
+      state.foldersPairs = [...state.foldersPairs, ...uniqueNew];
+      renderFolderPairs({ append: true, newPairs: uniqueNew });
+    } else {
+      state.foldersPairs = newPairs;
+      renderFolderPairs({ append: false });
+    }
+
+    const remainingAfter = Math.max(0, Number(data.summary.filteredPairs ?? data.summary.totalPairs ?? 0) - state.pairsOffset);
+    if (paginationHadFocus && (!data.summary.hasMorePairs || remainingAfter <= 0)) {
+      const container = document.getElementById('pairs-list');
+      const selector = firstAppendedKey ? `.folder-dup-card[data-pair-key="${CSS.escape(firstAppendedKey)}"]` : '';
+      focusFirstAppendedGroup(container, selector, 'btn-refresh-exact');
+    }
+  } catch (error) {
+    if (reqId === state.pairsRequestSeq) {
+      if (!append) {
+        state.foldersPairs = [];
+        state.pairsOffset = 0;
+        const sumEl = document.getElementById('pairs-summary-bar');
+        const listEl = document.getElementById('pairs-list');
+        if (sumEl) {
+          sumEl.textContent = '';
+        }
+        if (listEl) {
+          listEl.innerHTML = `<div class="card empty-state">Could not analyze overlapping folder pairs: ${escapeHtml(error.message)}</div>`;
+        }
+      }
+      showToast(error.message);
+    }
+  } finally {
+    if (reqId === state.pairsRequestSeq) {
+      state.pairsLoading = false;
+      updatePairsPaginationControls();
+    }
+  }
+}
+
+async function loadDuplicateFolders(append = false, { silent = false } = {}) {
+  if (append && (state.foldersLoading || state.bulkDeleteRunning)) {
+    return;
+  }
+  let pairsReqId = null;
+  if (!append) {
+    clearTimeout(state.foldersSearchTimer);
+    clearTimeout(state.pairsSearchTimer);
+    state.foldersData = [];
+    state.foldersSummary = null;
+    state.foldersOffset = 0;
+    state.pairsOffset = 0;
+    state.foldersError = null;
+    pairsReqId = ++state.pairsRequestSeq;
+  }
+  const reqId = ++state.foldersRequestSeq;
+  const nextOffset = append ? state.foldersOffset : 0;
+  const paginationEl = document.getElementById('folders-pagination');
+  const paginationHadFocus = append && Boolean(paginationEl && paginationEl.contains(document.activeElement));
+  state.foldersLoading = true;
+  const refreshBtn = document.getElementById('btn-refresh-exact');
+  if (refreshBtn && !silent) {
+    refreshBtn.disabled = true;
+  }
+  updateFoldersPaginationControls();
+  updatePairsPaginationControls();
+
+  if (!append && !silent) {
+    const sumEl = document.getElementById('folders-summary-bar');
+    const listEl = document.getElementById('folders-list');
+    const pairsSumEl = document.getElementById('pairs-summary-bar');
+    const pairsEl = document.getElementById('pairs-list');
+    if (sumEl) {
+      sumEl.textContent = 'Analyzing duplicate folders...';
+    }
+    if (listEl) {
+      listEl.innerHTML = '<div class="card empty-state">Analyzing duplicate folders...</div>';
+    }
+    if (pairsSumEl && state.exactView === 'pairs') {
+      pairsSumEl.textContent = 'Analyzing overlapping folder pairs...';
+    }
+    if (pairsEl && state.exactView === 'pairs') {
+      pairsEl.innerHTML = '<div class="card empty-state">Analyzing overlapping folder pairs...</div>';
+    }
+  }
+
+  const params = new URLSearchParams({
+    includeSubtrees: String(Boolean(document.getElementById('folders-include-subtrees')?.checked)),
+    onlyRedundant: String(Boolean(document.getElementById('folders-only-redundant')?.checked)),
+    search: (document.getElementById('folders-search')?.value || '').trim(),
+    pairSearch: (document.getElementById('pairs-search')?.value || '').trim(),
+    sortBy: document.getElementById('folders-sort')?.value || 'bytes',
+    limit: String(state.foldersLimit),
+    offset: String(nextOffset),
+    pairLimit: String(state.pairsLimit),
+    pairOffset: '0',
+  });
+
+  try {
+    const data = await api(`/api/duplicates/folders?${params.toString()}`);
+    if (reqId !== state.foldersRequestSeq) {
+      return;
+    }
+    const ownsPairs = !append && pairsReqId === state.pairsRequestSeq;
+    state.foldersError = null;
+    if (ownsPairs) {
+      state.foldersSummary = data.summary;
+      const newPairs = Array.isArray(data.pairs) ? data.pairs : [];
+      state.foldersPairs = newPairs;
+      state.pairsOffset = newPairs.length;
+    } else {
+      const prevPairsSummary = state.foldersSummary;
+      state.foldersSummary = prevPairsSummary
+        ? {
+            ...data.summary,
+            totalPairs: prevPairsSummary.totalPairs,
+            filteredPairs: prevPairsSummary.filteredPairs,
+            pairOffset: prevPairsSummary.pairOffset,
+            pairLimit: prevPairsSummary.pairLimit,
+            hasMorePairs: prevPairsSummary.hasMorePairs,
+          }
+        : data.summary;
+    }
+    const newFolders = Array.isArray(data.folders) ? data.folders : [];
+    state.foldersOffset = nextOffset + newFolders.length;
+
+    const foldersBadge = document.getElementById('exact-folders-badge');
+    const pairsBadge = document.getElementById('exact-pairs-badge');
+    if (foldersBadge) {
+      foldersBadge.textContent = String(data.summary.totalFoldersWithDuplicates ?? 0);
+    }
+    if (pairsBadge && ownsPairs) {
+      pairsBadge.textContent = String(data.summary.totalPairs ?? 0);
+    }
+
+    let firstAppendedFolder = null;
+    if (append) {
+      const existing = new Set(state.foldersData.map((f) => f.folderPath));
+      const uniqueNew = newFolders.filter((f) => !existing.has(f.folderPath));
+      firstAppendedFolder = uniqueNew[0]?.folderPath || null;
+      state.foldersData = [...state.foldersData, ...uniqueNew];
+      renderDuplicateFolders({ append: true, newFolders: uniqueNew });
+    } else {
+      state.foldersData = newFolders;
+      renderDuplicateFolders({ append: false });
+      if (ownsPairs) {
+        renderFolderPairs({ append: false });
+      }
+    }
+
+    const sumEl = document.getElementById('folders-summary-bar');
+    if (sumEl) {
+      const s = data.summary;
+      sumEl.textContent = `Showing ${state.foldersData.length.toLocaleString()} of ${Number(s.filteredFolders || 0).toLocaleString()} folder(s) · ${Number(s.totalRedundantFolders || 0).toLocaleString()} 100% redundant (${formatBytes(s.totalRedundantBytes || 0)} reclaimable)`;
+    }
+    const remainingAfter = Math.max(0, Number(data.summary.filteredFolders || 0) - state.foldersOffset);
+    if (paginationHadFocus && (!data.summary.hasMore || remainingAfter <= 0)) {
+      const container = document.getElementById('folders-list');
+      const selector = firstAppendedFolder
+        ? `.folder-dup-card[data-folder-path="${CSS.escape(firstAppendedFolder)}"]`
+        : '';
+      focusFirstAppendedGroup(container, selector, 'btn-refresh-exact');
+    }
+  } catch (error) {
+    if (reqId === state.foldersRequestSeq) {
+      if (!append && !silent) {
+        const ownsPairs = pairsReqId === state.pairsRequestSeq;
+        state.foldersError = error.message || 'Unknown error';
+        state.foldersData = [];
+        state.foldersOffset = 0;
+        if (ownsPairs) {
+          state.foldersPairs = [];
+          state.foldersSummary = null;
+          state.pairsOffset = 0;
+        }
+        const sumEl = document.getElementById('folders-summary-bar');
+        const listEl = document.getElementById('folders-list');
+        if (sumEl) {
+          sumEl.textContent = '';
+        }
+        if (listEl) {
+          listEl.innerHTML = `<div class="card empty-state">Could not analyze duplicate folders: ${escapeHtml(error.message)}</div>`;
+        }
+        if (ownsPairs) {
+          const pairsSumEl = document.getElementById('pairs-summary-bar');
+          const pairsEl = document.getElementById('pairs-list');
+          if (pairsSumEl) {
+            pairsSumEl.textContent = '';
+          }
+          if (pairsEl) {
+            pairsEl.innerHTML = `<div class="card empty-state">Could not analyze overlapping folder pairs: ${escapeHtml(error.message)}</div>`;
+          }
+        }
+        showToast(error.message);
+      } else if (append) {
+        showToast(error.message);
+      }
+    }
+  } finally {
+    if (reqId === state.foldersRequestSeq) {
+      state.foldersLoading = false;
+      if (refreshBtn && !state.exactLoading) {
+        refreshBtn.disabled = false;
+      }
+      updateFoldersPaginationControls();
+      updatePairsPaginationControls();
+    }
+  }
+}
+
+async function runBulkPlanAndExecute(planPayload, triggerBtn = null) {
+  if (state.bulkDeletePlanning || state.bulkDeleteRunning || state.exactDeleting || state.isScanning) {
+    return;
+  }
+  state.bulkDeletePlanning = true;
+  let restoreTriggerFocus = false;
+  const prevLabel = triggerBtn ? triggerBtn.textContent : '';
+  if (triggerBtn) {
+    triggerBtn.textContent = 'Calculating…';
+  }
+  syncBulkDeleteButtonsDisabled();
+
+  try {
+    const plan = await api('/api/duplicates/bulk-plan', {
+      method: 'POST',
+      body: JSON.stringify(planPayload),
+    });
+
+    if (triggerBtn && triggerBtn.isConnected) {
+      triggerBtn.textContent = prevLabel;
+    }
+
+    if (!plan || plan.fileCount === 0) {
+      restoreTriggerFocus = true;
+      showToast('No eligible duplicate files match this rule (all remaining files are unique or already clean).');
+      return;
+    }
+
+    const modeLabel =
+      plan.softDeleteMode === 'recycle-bin'
+        ? 'Windows Recycle Bin (no in-app undo)'
+        : 'Quarantine (1-click batch undo)';
+    const warningBannerText = plan.warnings?.length ? plan.warnings.join(' ') : '';
+    const autoRulesNote =
+      planPayload.mode === 'all-matching' ? ' Uses automatic keep rules (not manual card checkboxes).' : '';
+    const folderLines = (plan.folderBreakdown || []).map(
+      (item) =>
+        `${item.folderPath} — ${item.fileCount.toLocaleString()} file(s) (${formatBytes(item.bytes)})${item.isPreferred ? ' [PREFERRED]' : ''}`,
+    );
+    const moreFolders =
+      plan.totalAffectedFolders > folderLines.length
+        ? [`…and ${(plan.totalAffectedFolders - folderLines.length).toLocaleString()} more folder(s)`]
+        : [];
+    const sampleLines = (plan.samplePaths || []).slice(0, 5);
+    const moreFiles =
+      plan.fileCount > sampleLines.length
+        ? [`…and ${(plan.fileCount - sampleLines.length).toLocaleString()} more file(s)`]
+        : [];
+    const detail = [
+      'Folders to clean:',
+      ...folderLines,
+      ...moreFolders,
+      '',
+      'Sample files:',
+      ...sampleLines,
+      ...moreFiles,
+    ].join('\n');
+
+    const confirmed = await openConfirmDialog({
+      title:
+        plan.preferredFolderFileCount > 0
+          ? 'Preferred Folder Files Included — Confirm Bulk Soft-Delete'
+          : 'Preview & Confirm Bulk Soft-Delete',
+      warning: warningBannerText,
+      message: `${plan.summaryLabel}.${autoRulesNote} Soft-delete ${plan.fileCount.toLocaleString()} file(s) (${formatBytes(plan.totalBytes)}) across ${plan.groupCount.toLocaleString()} duplicate group(s) to ${modeLabel}? ${plan.keptSafeguard}`,
+      detail,
+      confirmLabel: `Soft-Delete ${plan.fileCount.toLocaleString()} File(s)`,
+      triggerElement: triggerBtn,
+    });
+    if (!confirmed) {
+      restoreTriggerFocus = true;
+      return;
+    }
+
+    const started = await api('/api/duplicates/bulk-soft-delete', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...planPayload,
+        expectedPlanToken: plan.planToken,
+      }),
+    });
+    if (!started.started) {
+      restoreTriggerFocus = true;
+      showToast(started.message || 'No eligible duplicate files to soft-delete.');
+      refreshActiveTab();
+      return;
+    }
+    updateBulkDeleteBanner(started.activeDeleteJob);
+    if (started.activeDeleteJob?.running) {
+      startBulkDeletePolling();
+    } else if (started.activeDeleteJob?.finishedAt) {
+      state.lastHandledDeleteJobFinishedAt = started.activeDeleteJob.finishedAt;
+      showBulkDeleteCompletionToast(started.activeDeleteJob);
+      refreshActiveTab();
+    }
+  } catch (error) {
+    restoreTriggerFocus = true;
+    showToast(error.message);
+  } finally {
+    state.bulkDeletePlanning = false;
+    if (triggerBtn && triggerBtn.isConnected) {
+      triggerBtn.textContent = prevLabel;
+    }
+    syncBulkDeleteButtonsDisabled();
+    if (restoreTriggerFocus && triggerBtn && triggerBtn.isConnected && !triggerBtn.disabled) {
+      triggerBtn.focus();
     }
   }
 }
@@ -1859,7 +2793,7 @@ function renderExactGroupHtml(group) {
           <strong>${group.count} identical copies</strong>
           <span class="muted"> · ${formatBytes(group.fileSize)} each · ${formatBytes(group.reclaimableBytes)} reclaimable · SHA-256 <code>${escapeHtml(group.sha256.slice(0, 12))}</code></span>
         </div>
-        <button type="button" class="btn btn-danger btn-sm btn-resolve-group" data-sha="${escapeHtml(group.sha256)}" ${deleteCount === 0 || state.exactDeleting ? 'disabled' : ''}>
+        <button type="button" class="btn btn-danger btn-sm btn-resolve-group" data-sha="${escapeHtml(group.sha256)}" ${deleteCount === 0 || state.exactDeleting || state.bulkDeleteRunning ? 'disabled' : ''}>
           Soft-Delete ${deleteCount} Unchecked
         </button>
       </div>
@@ -2025,14 +2959,39 @@ async function applyExactGroupSoftDeleteInPlace(sha, deletedPaths, { restoreFocu
   );
   const activeOnlyPreferred = Boolean(document.getElementById('exact-only-preferred')?.checked);
   const activeOnlyCross = Boolean(document.getElementById('exact-only-cross')?.checked);
+  const activeOnlyCopyNames = Boolean(document.getElementById('exact-only-copy-names')?.checked);
   const activeMediaType = document.getElementById('exact-media-type')?.value || 'all';
   const activeSearch = String(document.getElementById('exact-search')?.value || '').trim().toLowerCase();
   const matchesSearch =
     !activeSearch ||
     sha.startsWith(activeSearch) ||
     remainingFiles.some((f) => String(f.path || '').toLowerCase().includes(activeSearch));
+  let matchesSameFolderCopy = true;
+  if (activeOnlyCopyNames) {
+    const dirCopyState = new Map();
+    matchesSameFolderCopy = false;
+    for (const f of remainingFiles) {
+      const dir = splitFilePath(f.path).dir;
+      const key = isWin32 ? dir.toLowerCase() : dir;
+      let st = dirCopyState.get(key);
+      if (!st) {
+        st = { clean: false, copy: false };
+        dirCopyState.set(key, st);
+      }
+      if (f.hasCopyName) {
+        st.copy = true;
+      } else {
+        st.clean = true;
+      }
+      if (st.clean && st.copy) {
+        matchesSameFolderCopy = true;
+        break;
+      }
+    }
+  }
   const stillMatchesFilters =
     matchesSearch &&
+    matchesSameFolderCopy &&
     (!activeOnlyPreferred || remainingFiles.some((f) => f.isPreferred)) &&
     (!activeOnlyCross || distinctDirs.size > 1) &&
     (activeMediaType === 'all' || remainingFiles.some((f) => f.mediaType === activeMediaType));
@@ -2150,7 +3109,7 @@ function updateExactCardStateInPlace(checkbox) {
     const deleteCount = group.files.filter((f) => !keepSet.has(f.path)).length;
     const btn = groupEl.querySelector('.btn-resolve-group');
     if (btn) {
-      btn.disabled = deleteCount === 0 || state.exactDeleting;
+      btn.disabled = deleteCount === 0 || state.exactDeleting || state.bulkDeleteRunning;
       btn.textContent = `Soft-Delete ${deleteCount} Unchecked`;
     }
   }
@@ -3175,13 +4134,67 @@ function attachEventListeners() {
       document.getElementById('exact-media-type').value = 'all';
       document.getElementById('exact-only-preferred').checked = false;
       document.getElementById('exact-only-cross').checked = false;
+      const copyNamesEl = document.getElementById('exact-only-copy-names');
+      if (copyNamesEl) {
+        copyNamesEl.checked = false;
+      }
       loadExactDuplicates(false);
+      return;
+    }
+
+    const clearFolderFiltersBtn = event.target.closest('.btn-clear-folder-filters');
+    if (clearFolderFiltersBtn) {
+      const searchEl = document.getElementById('folders-search');
+      const onlyRedundantEl = document.getElementById('folders-only-redundant');
+      if (searchEl) {
+        searchEl.value = '';
+      }
+      if (onlyRedundantEl) {
+        onlyRedundantEl.checked = false;
+      }
+      loadDuplicateFolders(false);
+      return;
+    }
+
+    const clearPairFiltersBtn = event.target.closest('.btn-clear-pair-filters');
+    if (clearPairFiltersBtn) {
+      const pairSearchEl = document.getElementById('pairs-search');
+      if (pairSearchEl) {
+        pairSearchEl.value = '';
+      }
+      loadFolderPairs(false);
+      return;
+    }
+
+    const cleanFolderBtn = event.target.closest('.btn-clean-folder');
+    if (cleanFolderBtn) {
+      await runBulkPlanAndExecute(
+        {
+          mode: 'folder',
+          folderPath: cleanFolderBtn.dataset.folderPath || '',
+          includeSubtrees: cleanFolderBtn.dataset.includeSubtrees === 'true',
+        },
+        cleanFolderBtn,
+      );
+      return;
+    }
+
+    const cleanPairBtn = event.target.closest('.btn-clean-pair');
+    if (cleanPairBtn) {
+      await runBulkPlanAndExecute(
+        {
+          mode: 'folder-pair',
+          keepFolder: cleanPairBtn.dataset.keepFolder || '',
+          deleteFolder: cleanPairBtn.dataset.deleteFolder || '',
+        },
+        cleanPairBtn,
+      );
       return;
     }
 
     const resolveGroupBtn = event.target.closest('.btn-resolve-group');
     if (resolveGroupBtn) {
-      if (state.exactDeleting) {
+      if (state.exactDeleting || state.bulkDeleteRunning) {
         return;
       }
       const sha = resolveGroupBtn.dataset.sha;
@@ -3504,6 +4517,31 @@ function attachEventListeners() {
     }
   });
 
+  document.getElementById('btn-cancel-bulk-delete').addEventListener('click', async () => {
+    if (state.bulkDeleteCancelRequested) {
+      return;
+    }
+    const cancelBtn = document.getElementById('btn-cancel-bulk-delete');
+    state.bulkDeleteCancelRequested = true;
+    state.bulkDeleteCancelHadFocus = true;
+    cancelBtn.disabled = true;
+    cancelBtn.textContent = 'Stopping…';
+    try {
+      await api('/api/soft-delete/cancel', { method: 'POST' });
+      const targetText =
+        state.bulkDeleteMode === 'recycle-bin'
+          ? 'Stopping bulk soft-delete (already moved files stay in Windows Recycle Bin)...'
+          : 'Stopping bulk soft-delete (already moved files stay safely in Quarantine)...';
+      showToast(targetText);
+    } catch (error) {
+      state.bulkDeleteCancelRequested = false;
+      state.bulkDeleteCancelHadFocus = false;
+      cancelBtn.disabled = false;
+      cancelBtn.textContent = 'Cancel';
+      showToast(error.message);
+    }
+  });
+
   document.getElementById('btn-immich-rescan').addEventListener('click', async () => {
     try {
       const res = await api('/api/immich/scan-libraries', { method: 'POST' });
@@ -3513,7 +4551,56 @@ function attachEventListeners() {
     }
   });
 
-  document.getElementById('btn-refresh-exact').addEventListener('click', () => loadExactDuplicates(false));
+  const exactSubtabs = [...document.querySelectorAll('.exact-subtab[data-exact-view]')];
+  exactSubtabs.forEach((btn) => {
+    btn.addEventListener('click', () => switchExactView(btn.dataset.exactView));
+  });
+  document.getElementById('exact-subtabs-list')?.addEventListener('keydown', (event) => {
+    const currentIdx = exactSubtabs.indexOf(document.activeElement);
+    if (currentIdx === -1) {
+      return;
+    }
+    let nextIdx = -1;
+    if (event.key === 'ArrowRight') {
+      nextIdx = (currentIdx + 1) % exactSubtabs.length;
+    } else if (event.key === 'ArrowLeft') {
+      nextIdx = (currentIdx - 1 + exactSubtabs.length) % exactSubtabs.length;
+    } else if (event.key === 'Home') {
+      nextIdx = 0;
+    } else if (event.key === 'End') {
+      nextIdx = exactSubtabs.length - 1;
+    }
+    if (nextIdx >= 0) {
+      event.preventDefault();
+      const targetBtn = exactSubtabs[nextIdx];
+      switchExactView(targetBtn.dataset.exactView);
+      targetBtn.focus();
+    }
+  });
+
+  document.getElementById('btn-refresh-exact').addEventListener('click', () => {
+    if (state.exactView === 'groups') {
+      loadExactDuplicates(false);
+      loadDuplicateFolders(false, { silent: true });
+    } else {
+      loadDuplicateFolders(false);
+    }
+  });
+
+  document.getElementById('btn-bulk-clean-matching').addEventListener('click', async (event) => {
+    await runBulkPlanAndExecute(
+      {
+        mode: 'all-matching',
+        search: document.getElementById('exact-search').value.trim(),
+        mediaType: document.getElementById('exact-media-type').value,
+        onlyWithPreferred: document.getElementById('exact-only-preferred').checked,
+        onlyCrossFolder: document.getElementById('exact-only-cross').checked,
+        onlySameFolderCopyNames: Boolean(document.getElementById('exact-only-copy-names')?.checked),
+      },
+      event.currentTarget,
+    );
+  });
+
   document.getElementById('exact-search').addEventListener('input', () => {
     clearTimeout(state.exactSearchTimer);
     state.exactSearchTimer = setTimeout(() => loadExactDuplicates(false), 250);
@@ -3530,6 +4617,7 @@ function attachEventListeners() {
   });
   document.getElementById('exact-only-preferred').addEventListener('change', () => loadExactDuplicates(false));
   document.getElementById('exact-only-cross').addEventListener('change', () => loadExactDuplicates(false));
+  document.getElementById('exact-only-copy-names').addEventListener('change', () => loadExactDuplicates(false));
   const showPreviewsToggle = document.getElementById('exact-show-previews');
   showPreviewsToggle.checked = state.exactShowPreviews;
   showPreviewsToggle.addEventListener('change', (event) => {
@@ -3538,13 +4626,35 @@ function attachEventListeners() {
     if (!state.exactLoading && !state.exactError && state.exactSummary !== null && state.exactGroups.length > 0) {
       renderExactGroups({ append: false });
     }
+    if (!state.foldersLoading && !state.foldersError && state.foldersSummary !== null && state.foldersData.length > 0) {
+      renderDuplicateFolders({ append: false });
+    }
   });
   document.getElementById('btn-exact-load-more').addEventListener('click', () => {
     loadExactDuplicates(true);
   });
 
+  document.getElementById('folders-search').addEventListener('input', () => {
+    clearTimeout(state.foldersSearchTimer);
+    state.foldersSearchTimer = setTimeout(() => loadDuplicateFolders(false), 250);
+  });
+  document.getElementById('folders-sort').addEventListener('change', () => loadDuplicateFolders(false));
+  document.getElementById('folders-include-subtrees').addEventListener('change', () => loadDuplicateFolders(false));
+  document.getElementById('folders-only-redundant').addEventListener('change', () => loadDuplicateFolders(false));
+  document.getElementById('btn-folders-load-more').addEventListener('click', () => {
+    loadDuplicateFolders(true);
+  });
+
+  document.getElementById('pairs-search')?.addEventListener('input', () => {
+    clearTimeout(state.pairsSearchTimer);
+    state.pairsSearchTimer = setTimeout(() => loadFolderPairs(false), 250);
+  });
+  document.getElementById('btn-pairs-load-more')?.addEventListener('click', () => {
+    loadFolderPairs(true);
+  });
+
   document.getElementById('btn-soft-delete-all-suggested').addEventListener('click', async () => {
-    if (state.exactDeleting || state.exactLoading) {
+    if (state.exactDeleting || state.exactLoading || state.bulkDeleteRunning || state.bulkDeletePlanning) {
       return;
     }
     const { paths, totalBytes, emptyKeepGroups, affectedGroups } = getBulkExactSelectionStats();
@@ -3585,6 +4695,7 @@ function attachEventListeners() {
       state.exactDeleting = false;
       state.exactDeletingLabel = '';
       await loadExactDuplicates(false);
+      loadDuplicateFolders(false, { silent: true });
       loadBadgesOnly();
     } catch (error) {
       showToast(error.message);
@@ -3600,10 +4711,10 @@ function attachEventListeners() {
   document.getElementById('btn-refresh-visual').addEventListener('click', loadVisualDuplicates);
   document.getElementById('btn-visual-load-more').addEventListener('click', () => renderVisualGroups({ append: true }));
 
-  document.querySelectorAll('.subtab').forEach((btn) => {
+  document.querySelectorAll('.subtab[data-backup-view]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const target = btn.dataset.backupView;
-      document.querySelectorAll('.subtab').forEach((b) => {
+      document.querySelectorAll('.subtab[data-backup-view]').forEach((b) => {
         const active = b === btn;
         b.classList.toggle('active', active);
         b.setAttribute('aria-selected', String(active));

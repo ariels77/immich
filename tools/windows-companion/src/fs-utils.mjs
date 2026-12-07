@@ -64,7 +64,11 @@ export async function resolveNearestExistingRealPath(targetPath) {
   }
 }
 
-export async function validateRealFileInsideRoots(targetPath, allowedRoots, { excludedRoots = [] } = {}) {
+export async function validateRealFileInsideRoots(
+  targetPath,
+  allowedRoots,
+  { excludedRoots = [], realAllowedRoots = null, realExcludedRoots = null } = {},
+) {
   const resolved = path.resolve(targetPath);
   const validAllowed = allowedRoots.filter(Boolean);
   const validExcluded = excludedRoots.filter(Boolean);
@@ -97,12 +101,15 @@ export async function validateRealFileInsideRoots(targetPath, allowedRoots, { ex
     return { ok: false, reason: 'missing', message: error?.message ?? 'File not found' };
   }
 
-  const realExcluded = await resolveRealRoots(validExcluded);
+  const realExcluded = Array.isArray(realExcludedRoots) ? realExcludedRoots : await resolveRealRoots(validExcluded);
   if (realExcluded.some((root) => isPathInside(realTarget, root))) {
     return { ok: false, reason: 'excluded', message: 'Path resolves inside an excluded directory' };
   }
 
-  const realAllowed = await resolveRealRoots(validAllowed);
+  const realAllowed =
+    Array.isArray(realAllowedRoots) && realAllowedRoots.length === validAllowed.length
+      ? realAllowedRoots
+      : await resolveRealRoots(validAllowed);
   const matchingIndex = realAllowed.findIndex((root) => isPathInside(realTarget, root));
   if (matchingIndex === -1) {
     return { ok: false, reason: 'symlink-escape', message: 'Path resolves outside configured folders' };

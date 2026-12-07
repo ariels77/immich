@@ -3,7 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { copyFile, mkdir, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { pathExists, resolveCollisionFreePath, validateRealFileInsideRoots } from './fs-utils.mjs';
+import {
+  pathExists,
+  resolveCollisionFreePath,
+  resolveRealRoots,
+  validateRealFileInsideRoots,
+} from './fs-utils.mjs';
 import { hashFileSha256 } from './scanner.mjs';
 
 const defaultExecFileAsync = promisify(execFile);
@@ -108,7 +113,7 @@ function createCompactBatchId() {
   return `${stamp}_${randomUUID().slice(0, 8)}`;
 }
 
-async function resolveCurrentSha256(db, resolvedPath, info) {
+async function resolveCurrentSha256(db, resolvedPath, info, signal = null) {
   const indexed = db.getFileByPath('source', resolvedPath);
   if (
     indexed?.sha256 &&
@@ -117,7 +122,7 @@ async function resolveCurrentSha256(db, resolvedPath, info) {
   ) {
     return indexed.sha256;
   }
-  return hashFileSha256(resolvedPath);
+  return hashFileSha256(resolvedPath, signal);
 }
 
 export async function softDeleteFiles({
@@ -127,16 +132,67 @@ export async function softDeleteFiles({
   reason = 'duplicate',
   mode = null,
   auditLogger = null,
+  batchId: requestedBatchId = null,
+  signal = null,
+  onProgress = null,
+  expectedSha256ByPath = null,
 }) {
   const selectedMode = mode ?? config.softDeleteMode ?? 'quarantine';
-  const batchId = createCompactBatchId();
+  const batchId =
+    typeof requestedBatchId === 'string' && requestedBatchId.trim()
+      ? requestedBatchId.trim()
+      : createCompactBatchId();
   const deleted = [];
   const errors = [];
+  let completedBytes = 0;
+  let processedFiles = 0;
+  let cancelled = false;
+
+  const allowedRoots = (config.sourceFolders || []).filter(Boolean);
+  const excludedRoots = config.quarantineDir ? [config.quarantineDir] : [];
+  const [realAllowedRoots, realExcludedRoots] = await Promise.all([
+    resolveRealRoots(allowedRoots),
+    resolveRealRoots(excludedRoots),
+  ]);
+
+  const getExpectedSha256 = (resolvedPath) => {
+    if (!expectedSha256ByPath) {
+      return null;
+    }
+    if (expectedSha256ByPath instanceof Map) {
+      return expectedSha256ByPath.get(resolvedPath) || null;
+    }
+    return expectedSha256ByPath[resolvedPath] || null;
+  };
+
+  const emitProgress = (currentFile) => {
+    if (!onProgress) {
+      return;
+    }
+    try {
+      onProgress({
+        batchId,
+        processedFiles,
+        totalFiles: paths.length,
+        deletedFiles: deleted.length,
+        errorCount: errors.length,
+        completedBytes,
+        currentFile,
+      });
+    } catch {}
+  };
 
   for (const rawPath of paths) {
+    if (signal?.aborted) {
+      cancelled = true;
+      break;
+    }
+
     const resolved = path.resolve(String(rawPath));
-    const check = await validateRealFileInsideRoots(resolved, config.sourceFolders || [], {
-      excludedRoots: config.quarantineDir ? [config.quarantineDir] : [],
+    const check = await validateRealFileInsideRoots(resolved, allowedRoots, {
+      excludedRoots,
+      realAllowedRoots,
+      realExcludedRoots,
     });
 
     if (!check.ok) {
@@ -158,6 +214,8 @@ export async function softDeleteFiles({
           errorMessage: message,
         });
       }
+      processedFiles += 1;
+      emitProgress(resolved);
       continue;
     }
 
@@ -165,7 +223,34 @@ export async function softDeleteFiles({
     const size = Number(check.info.size);
 
     try {
-      sha256 = await resolveCurrentSha256(db, resolved, check.info);
+      sha256 = await resolveCurrentSha256(db, resolved, check.info, signal);
+      if (signal?.aborted) {
+        cancelled = true;
+        break;
+      }
+
+      const expectedSha256 = getExpectedSha256(resolved);
+      if (expectedSha256 && sha256 !== expectedSha256) {
+        const message = 'File changed on disk since last scan — skipped for safety';
+        errors.push({ path: resolved, message });
+        if (auditLogger) {
+          await auditLogger.record({
+            action: 'soft_delete',
+            status: 'error',
+            sourcePath: resolved,
+            sha256,
+            size,
+            batchId,
+            mode: selectedMode,
+            reason,
+            errorMessage: message,
+          });
+        }
+        processedFiles += 1;
+        emitProgress(resolved);
+        continue;
+      }
+
       let quarantinePath = null;
 
       if (selectedMode === 'recycle-bin') {
@@ -192,6 +277,7 @@ export async function softDeleteFiles({
         db.deleteFileByPath('source', resolved);
       });
       deleted.push(entry);
+      completedBytes += size;
 
       if (auditLogger) {
         await auditLogger.record({
@@ -208,6 +294,10 @@ export async function softDeleteFiles({
         });
       }
     } catch (error) {
+      if (error?.name === 'AbortError' || signal?.aborted) {
+        cancelled = true;
+        break;
+      }
       const message = error?.message ?? String(error);
       errors.push({ path: resolved, message });
       if (auditLogger) {
@@ -224,9 +314,11 @@ export async function softDeleteFiles({
         });
       }
     }
+    processedFiles += 1;
+    emitProgress(resolved);
   }
 
-  return { batchId, mode: selectedMode, deleted, errors };
+  return { batchId, mode: selectedMode, deleted, errors, cancelled };
 }
 
 export async function restoreSoftDeleteEntry({ db, id, auditLogger = null }) {
@@ -279,6 +371,7 @@ export async function restoreSoftDeleteEntry({ db, id, auditLogger = null }) {
       originalPath: entry.originalPath,
       restoredPath,
       restoredAt,
+      sha256: entry.sha256,
       collisionRenamed: restoredPath !== entry.originalPath,
     };
   } catch (error) {

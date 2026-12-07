@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { normalizeComparePath } from './config.mjs';
+import { hasCopyLikeName } from './duplicates.mjs';
 
 export class CompanionDatabase {
   constructor(dbPath) {
@@ -23,6 +24,7 @@ export class CompanionDatabase {
         path TEXT NOT NULL,
         dir_key TEXT NOT NULL DEFAULT '',
         path_lower TEXT NOT NULL DEFAULT '',
+        has_copy_name INTEGER NOT NULL DEFAULT 0,
         root_key TEXT NOT NULL,
         root_path TEXT NOT NULL,
         relative_path TEXT NOT NULL,
@@ -118,10 +120,16 @@ export class CompanionDatabase {
     const indexedColNames = new Set(indexedColumns.map((col) => col.name));
     const missingDirKey = !indexedColNames.has('dir_key');
     const missingPathLower = !indexedColNames.has('path_lower');
+    const missingHasCopyName = !indexedColNames.has('has_copy_name');
     const needsIndexedBackfill =
       missingDirKey ||
       missingPathLower ||
-      Boolean(this.db.prepare("SELECT 1 FROM indexed_files WHERE dir_key = '' OR path_lower = '' LIMIT 1").get());
+      missingHasCopyName ||
+      Boolean(
+        this.db
+          .prepare("SELECT 1 FROM indexed_files WHERE dir_key = '' OR path_lower = '' OR has_copy_name NOT IN (0, 1) LIMIT 1")
+          .get(),
+      );
     if (needsIndexedBackfill) {
       this.runInTransaction(() => {
         if (missingDirKey) {
@@ -130,17 +138,23 @@ export class CompanionDatabase {
         if (missingPathLower) {
           this.db.exec("ALTER TABLE indexed_files ADD COLUMN path_lower TEXT NOT NULL DEFAULT ''");
         }
+        if (missingHasCopyName) {
+          this.db.exec('ALTER TABLE indexed_files ADD COLUMN has_copy_name INTEGER NOT NULL DEFAULT -1');
+        }
         const missingRows = this.db
-          .prepare("SELECT scope, path_key, path FROM indexed_files WHERE dir_key = '' OR path_lower = ''")
+          .prepare(
+            "SELECT scope, path_key, path, file_name FROM indexed_files WHERE dir_key = '' OR path_lower = '' OR has_copy_name NOT IN (0, 1)",
+          )
           .all();
         if (missingRows.length > 0) {
           const updateStmt = this.db.prepare(
-            'UPDATE indexed_files SET dir_key = ?, path_lower = ? WHERE scope = ? AND path_key = ?',
+            'UPDATE indexed_files SET dir_key = ?, path_lower = ?, has_copy_name = ? WHERE scope = ? AND path_key = ?',
           );
           for (const row of missingRows) {
             updateStmt.run(
               normalizeComparePath(path.dirname(row.path)),
               row.path.toLowerCase(),
+              hasCopyLikeName(row.file_name) ? 1 : 0,
               row.scope,
               row.path_key,
             );
@@ -148,6 +162,8 @@ export class CompanionDatabase {
         }
       });
     }
+
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_indexed_files_scope_dir_key ON indexed_files (scope, dir_key);');
 
     const scanColumns = this.db.prepare('PRAGMA table_info(scan_history)').all();
     const scanColNames = new Set(scanColumns.map((col) => col.name));
@@ -178,13 +194,14 @@ export class CompanionDatabase {
       ),
       upsertFile: this.db.prepare(
         `INSERT INTO indexed_files (
-          scope, path_key, path, dir_key, path_lower, root_key, root_path, relative_path, file_name, ext, media_type,
+          scope, path_key, path, dir_key, path_lower, has_copy_name, root_key, root_path, relative_path, file_name, ext, media_type,
           size, mtime_ms, birthtime_ms, sha256, last_seen_scan_id, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(scope, path_key) DO UPDATE SET
           path = excluded.path,
           dir_key = excluded.dir_key,
           path_lower = excluded.path_lower,
+          has_copy_name = excluded.has_copy_name,
           root_key = excluded.root_key,
           root_path = excluded.root_path,
           relative_path = excluded.relative_path,
@@ -200,7 +217,8 @@ export class CompanionDatabase {
       ),
       touchFileScan: this.db.prepare(
         `UPDATE indexed_files
-         SET last_seen_scan_id = ?, path = ?, dir_key = ?, path_lower = ?, root_key = ?, root_path = ?, relative_path = ?
+         SET last_seen_scan_id = ?, path = ?, dir_key = ?, path_lower = ?, file_name = ?, has_copy_name = ?,
+             root_key = ?, root_path = ?, relative_path = ?
          WHERE scope = ? AND path_key = ?`,
       ),
       deleteUnseenForRoot: this.db.prepare(
@@ -216,6 +234,12 @@ export class CompanionDatabase {
          FROM indexed_files
          WHERE scope = ?
          ORDER BY path ASC`,
+      ),
+      getFilesForFolderAnalysis: this.db.prepare(
+        `SELECT path, path_key AS pathKey, dir_key AS dirKey, root_path AS rootPath,
+                file_name AS fileName, media_type AS mediaType, size, sha256
+         FROM indexed_files
+         WHERE scope = ?`,
       ),
       hasHashInScope: this.db.prepare('SELECT 1 AS found FROM indexed_files WHERE scope = ? AND sha256 = ? LIMIT 1'),
       getDuplicateGroupsByScope: this.db.prepare(
@@ -408,6 +432,7 @@ export class CompanionDatabase {
       record.path,
       normalizeComparePath(path.dirname(record.path)),
       record.path.toLowerCase(),
+      hasCopyLikeName(record.fileName) ? 1 : 0,
       normalizeComparePath(record.rootPath),
       record.rootPath,
       record.relativePath,
@@ -424,11 +449,14 @@ export class CompanionDatabase {
   }
 
   touchFileScan(scope, filePath, scanId, rootPath, relativePath) {
+    const fileName = path.basename(filePath);
     this.stmts.touchFileScan.run(
       scanId,
       filePath,
       normalizeComparePath(path.dirname(filePath)),
       filePath.toLowerCase(),
+      fileName,
+      hasCopyLikeName(fileName) ? 1 : 0,
       normalizeComparePath(rootPath),
       rootPath,
       relativePath,
@@ -466,6 +494,10 @@ export class CompanionDatabase {
 
   getFilesByScope(scope) {
     return this.stmts.getFilesByScope.all(scope);
+  }
+
+  getFilesForFolderAnalysis(scope = 'source') {
+    return this.stmts.getFilesForFolderAnalysis.all(scope);
   }
 
   getDuplicateGroupsByScope(scope) {
@@ -520,6 +552,69 @@ export class CompanionDatabase {
     return groups;
   }
 
+  buildExactDuplicateFilter(
+    scope = 'source',
+    {
+      mediaType = 'all',
+      search = '',
+      preferredPrefixes = [],
+      onlyWithPreferred = false,
+      onlyCrossFolder = false,
+      onlySameFolderCopyNames = false,
+    } = {},
+  ) {
+    const whereClauses = ['scope = ?'];
+    const whereParams = [scope];
+    if (onlySameFolderCopyNames) {
+      whereClauses.push(
+        `sha256 IN (
+          SELECT sha256
+          FROM indexed_files
+          WHERE scope = ?
+          GROUP BY sha256, dir_key
+          HAVING MIN(has_copy_name) = 0 AND MAX(has_copy_name) = 1
+        )`,
+      );
+      whereParams.push(scope);
+    }
+
+    const havingClauses = ['COUNT(*) > 1'];
+    const havingParams = [];
+
+    if (mediaType === 'image' || mediaType === 'video') {
+      havingClauses.push('SUM(CASE WHEN media_type = ? THEN 1 ELSE 0 END) > 0');
+      havingParams.push(mediaType);
+    }
+
+    const normalizedSearch = String(search || '').trim().toLowerCase();
+    if (normalizedSearch) {
+      const escaped = normalizedSearch.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_');
+      havingClauses.push(
+        "MAX(CASE WHEN path_lower LIKE ? ESCAPE '\\' OR sha256 LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END) = 1",
+      );
+      havingParams.push(`%${escaped}%`, `${escaped}%`);
+    }
+
+    if (onlyWithPreferred && preferredPrefixes.length > 0) {
+      const prefChecks = [];
+      for (const pref of preferredPrefixes) {
+        prefChecks.push('(path_key = ? OR substr(path_key, 1, length(?)) = ?)');
+        havingParams.push(pref.normalized, pref.withSep, pref.withSep);
+      }
+      havingClauses.push(`MAX(CASE WHEN ${prefChecks.join(' OR ')} THEN 1 ELSE 0 END) = 1`);
+    }
+
+    if (onlyCrossFolder) {
+      havingClauses.push('COUNT(DISTINCT dir_key) > 1');
+    }
+
+    return {
+      whereSql: whereClauses.join(' AND '),
+      havingSql: havingClauses.join(' AND '),
+      params: [...whereParams, ...havingParams],
+    };
+  }
+
   queryExactDuplicatePage(
     scope = 'source',
     {
@@ -528,6 +623,7 @@ export class CompanionDatabase {
       preferredPrefixes = [],
       onlyWithPreferred = false,
       onlyCrossFolder = false,
+      onlySameFolderCopyNames = false,
       limit = 50,
       offset = 0,
     } = {},
@@ -541,37 +637,14 @@ export class CompanionDatabase {
       };
     }
 
-    const havingClauses = ['COUNT(*) > 1'];
-    const params = [scope];
-
-    if (mediaType === 'image' || mediaType === 'video') {
-      havingClauses.push('SUM(CASE WHEN media_type = ? THEN 1 ELSE 0 END) > 0');
-      params.push(mediaType);
-    }
-
-    const normalizedSearch = String(search || '').trim().toLowerCase();
-    if (normalizedSearch) {
-      const escaped = normalizedSearch.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_');
-      havingClauses.push(
-        "MAX(CASE WHEN path_lower LIKE ? ESCAPE '\\' OR sha256 LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END) = 1",
-      );
-      params.push(`%${escaped}%`, `${escaped}%`);
-    }
-
-    if (onlyWithPreferred && preferredPrefixes.length > 0) {
-      const prefChecks = [];
-      for (const pref of preferredPrefixes) {
-        prefChecks.push('(path_key = ? OR substr(path_key, 1, length(?)) = ?)');
-        params.push(pref.normalized, pref.withSep, pref.withSep);
-      }
-      havingClauses.push(`MAX(CASE WHEN ${prefChecks.join(' OR ')} THEN 1 ELSE 0 END) = 1`);
-    }
-
-    if (onlyCrossFolder) {
-      havingClauses.push('COUNT(DISTINCT dir_key) > 1');
-    }
-
-    const havingSql = havingClauses.join(' AND ');
+    const { whereSql, havingSql, params } = this.buildExactDuplicateFilter(scope, {
+      mediaType,
+      search,
+      preferredPrefixes,
+      onlyWithPreferred,
+      onlyCrossFolder,
+      onlySameFolderCopyNames,
+    });
 
     if (limit > 0) {
       const pageRows = this.db
@@ -582,7 +655,7 @@ export class CompanionDatabase {
                COUNT(*) - 1 AS extra_count,
                MAX(size) * (COUNT(*) - 1) AS reclaimable_bytes
              FROM indexed_files
-             WHERE scope = ?
+             WHERE ${whereSql}
              GROUP BY sha256
              HAVING ${havingSql}
            )
@@ -626,7 +699,7 @@ export class CompanionDatabase {
              COUNT(*) - 1 AS extra_count,
              MAX(size) * (COUNT(*) - 1) AS reclaimable_bytes
            FROM indexed_files
-           WHERE scope = ?
+           WHERE ${whereSql}
            GROUP BY sha256
            HAVING ${havingSql}
          )`,
@@ -639,6 +712,44 @@ export class CompanionDatabase {
       filteredReclaimableBytes: Number(summaryRow?.totalReclaimableBytes ?? 0),
       pageHashes: [],
     };
+  }
+
+  queryMatchingExactDuplicateHashes(
+    scope = 'source',
+    {
+      mediaType = 'all',
+      search = '',
+      preferredPrefixes = [],
+      onlyWithPreferred = false,
+      onlyCrossFolder = false,
+      onlySameFolderCopyNames = false,
+    } = {},
+  ) {
+    if (onlyWithPreferred && preferredPrefixes.length === 0) {
+      return [];
+    }
+    const { whereSql, havingSql, params } = this.buildExactDuplicateFilter(scope, {
+      mediaType,
+      search,
+      preferredPrefixes,
+      onlyWithPreferred,
+      onlyCrossFolder,
+      onlySameFolderCopyNames,
+    });
+    const rows = this.db
+      .prepare(
+        `SELECT
+           sha256,
+           COUNT(*) - 1 AS extra_count,
+           MAX(size) * (COUNT(*) - 1) AS reclaimable_bytes
+         FROM indexed_files
+         WHERE ${whereSql}
+         GROUP BY sha256
+         HAVING ${havingSql}
+         ORDER BY reclaimable_bytes DESC, extra_count DESC, sha256 ASC`,
+      )
+      .all(...params);
+    return rows.map((row) => row.sha256);
   }
 
   getMissingBackupCount() {

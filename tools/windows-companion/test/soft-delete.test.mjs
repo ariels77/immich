@@ -478,3 +478,103 @@ test('ImmichClient hardens redirects, path traversal, thumbnail MIME/IDs, and 40
   assert.equal(offlineStatus.connected, false);
   assert.match(offlineStatus.error, /ECONNREFUSED/);
 });
+
+test('softDeleteFiles supports custom batchId, pre-aborted and mid-batch AbortSignal, throwing onProgress, and expectedSha256ByPath drift guard', async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-sd-batch-'));
+  const sourceDir = path.join(tempRoot, 'Pictures');
+  const quarantineDir = path.join(tempRoot, 'quarantine');
+  await mkdir(sourceDir, { recursive: true });
+
+  const f1 = path.join(sourceDir, 'one.jpg');
+  const f2 = path.join(sourceDir, 'two.jpg');
+  const f3 = path.join(sourceDir, 'three.jpg');
+  const fDrift = path.join(sourceDir, 'drift.jpg');
+  await writeFile(f1, 'file-one-bytes');
+  await writeFile(f2, 'file-two-bytes');
+  await writeFile(f3, 'file-three-bytes');
+  await writeFile(fDrift, 'original-content');
+
+  const db = new CompanionDatabase(path.join(tempRoot, 'companion.sqlite'));
+  const auditLogger = new AuditLogger({ db, logFilePath: path.join(tempRoot, 'audit.jsonl') });
+  const config = {
+    sourceFolders: [sourceDir],
+    quarantineDir,
+    softDeleteMode: 'quarantine',
+  };
+
+  try {
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preRes = await softDeleteFiles({
+      db,
+      paths: [f1, f2],
+      config,
+      reason: 'pre-abort-test',
+      batchId: 'custom-pre-abort-batch',
+      signal: preAborted.signal,
+      auditLogger,
+    });
+    assert.equal(preRes.batchId, 'custom-pre-abort-batch');
+    assert.equal(preRes.cancelled, true);
+    assert.equal(preRes.deleted.length, 0);
+    assert.equal(await exists(f1), true);
+    assert.equal(await exists(f2), true);
+
+    const midController = new AbortController();
+    const progressEvents = [];
+    const midRes = await softDeleteFiles({
+      db,
+      paths: [f1, f2, f3],
+      config,
+      reason: 'mid-abort-test',
+      batchId: 'custom-mid-batch',
+      signal: midController.signal,
+      onProgress: (progress) => {
+        progressEvents.push(progress);
+        midController.abort();
+        throw new Error('UI callback exploded');
+      },
+      auditLogger,
+    });
+    assert.equal(midRes.batchId, 'custom-mid-batch');
+    assert.equal(midRes.cancelled, true);
+    assert.equal(midRes.deleted.length, 1);
+    assert.equal(progressEvents.length, 1);
+    assert.equal(progressEvents[0].batchId, 'custom-mid-batch');
+    assert.equal(progressEvents[0].processedFiles, 1);
+    assert.equal(progressEvents[0].totalFiles, 3);
+    assert.ok(midRes.deleted[0].quarantinePath.includes('custom-mid-batch'));
+    assert.equal(await exists(f1), false);
+    assert.equal(await exists(f2), true);
+    assert.equal(await exists(f3), true);
+
+    await writeFile(fDrift, 'mutated-on-disk-after-plan');
+    const expectedMap = new Map([[path.resolve(fDrift), 'a'.repeat(64)]]);
+    const driftRes = await softDeleteFiles({
+      db,
+      paths: [fDrift, f2],
+      expectedSha256ByPath: expectedMap,
+      config,
+      reason: 'drift-guard-test',
+      batchId: 'custom-drift-batch',
+      auditLogger,
+    });
+    assert.equal(driftRes.cancelled, false);
+    assert.equal(driftRes.deleted.length, 1);
+    assert.equal(driftRes.deleted[0].originalPath, f2);
+    assert.equal(driftRes.errors.length, 1);
+    assert.equal(driftRes.errors[0].path, fDrift);
+    assert.match(driftRes.errors[0].message, /changed on disk since last scan/);
+    assert.equal(await exists(fDrift), true);
+    assert.equal(await exists(f2), false);
+
+    const restored = await restoreSoftDeleteEntry({ db, id: midRes.deleted[0].id, auditLogger });
+    assert.equal(typeof restored.sha256, 'string');
+    assert.equal(restored.sha256.length, 64);
+    assert.equal(await exists(f1), true);
+  } finally {
+    db.close();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+

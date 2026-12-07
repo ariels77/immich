@@ -2,9 +2,16 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { CompanionDatabase } from '../src/database.mjs';
-import { buildExactDuplicateReport, compareKeepPriority, hasCopyLikeName } from '../src/duplicates.mjs';
+import {
+  buildDuplicateFoldersReport,
+  buildExactDuplicateReport,
+  compareKeepPriority,
+  hasCopyLikeName,
+  planBulkDuplicateSoftDelete,
+} from '../src/duplicates.mjs';
 import { scanScope } from '../src/scanner.mjs';
 
 test('hasCopyLikeName detects common Windows duplicate filename patterns', () => {
@@ -498,3 +505,496 @@ test('SQL and JS fallback handle emoji preferred folders, Turkish Unicode dir_ke
     await rm(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('buildDuplicateFoldersReport and planBulkDuplicateSoftDelete enforce safe-keep invariants across folders, subtrees, pairs, and all-matching rules', async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-stage1-dup-'));
+  const db = new CompanionDatabase(path.join(tempRoot, 'companion.sqlite'));
+  const prefDir = path.join(tempRoot, 'Preferred');
+  const downloadsRoot = path.join(tempRoot, 'Downloads');
+  const fullMirror = path.join(downloadsRoot, 'FullMirror');
+  const partialDir = path.join(downloadsRoot, 'Partial');
+  const internalOnlyDir = path.join(downloadsRoot, 'InternalOnly');
+  const treeRoot = path.join(downloadsRoot, 'PhoneDump');
+  const treeSubA = path.join(treeRoot, 'DCIM');
+  const treeSubB = path.join(treeRoot, 'WhatsApp');
+
+  try {
+    const addFile = (rootPath, dirPath, fileName, sha256, size, mediaType = 'image') => {
+      const filePath = path.join(dirPath, fileName);
+      db.upsertFile({
+        path: filePath,
+        scope: 'source',
+        rootPath,
+        relativePath: path.relative(rootPath, filePath),
+        fileName,
+        ext: path.extname(fileName),
+        mediaType,
+        size,
+        mtimeMs: 1_700_000_000_000,
+        birthtimeMs: 1_700_000_000_000,
+        sha256,
+        scanId: 'stage1-scan',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      });
+    };
+
+    const sha1 = '1'.repeat(64);
+    const sha2 = '2'.repeat(64);
+    const sha3 = '3'.repeat(64);
+    const shaInternal = '4'.repeat(64);
+    const shaTreeInternal = '5'.repeat(64);
+    const shaUnique = '6'.repeat(64);
+
+    db.runInTransaction(() => {
+      addFile(prefDir, prefDir, 'sunset.jpg', sha1, 5000);
+      addFile(prefDir, prefDir, 'sunset (1).jpg', sha1, 5000);
+      addFile(prefDir, prefDir, 'clip.mp4', sha2, 9000, 'video');
+      addFile(prefDir, prefDir, 'mountain.jpg', sha3, 4000);
+
+      addFile(downloadsRoot, fullMirror, 'sunset.jpg', sha1, 5000);
+      addFile(downloadsRoot, fullMirror, 'clip.mp4', sha2, 9000, 'video');
+
+      addFile(downloadsRoot, partialDir, 'clip.mp4', sha2, 9000, 'video');
+      addFile(downloadsRoot, partialDir, 'only_here.jpg', shaUnique, 3000);
+
+      addFile(downloadsRoot, internalOnlyDir, 'dup_a.jpg', shaInternal, 2000);
+      addFile(downloadsRoot, internalOnlyDir, 'dup_a (1).jpg', shaInternal, 2000);
+
+      addFile(downloadsRoot, treeSubA, 'sunset.jpg', sha1, 5000);
+      addFile(downloadsRoot, treeSubA, 'subtree_only.jpg', shaTreeInternal, 7000);
+      addFile(downloadsRoot, treeSubB, 'mountain.jpg', sha3, 4000);
+      addFile(downloadsRoot, treeSubB, 'subtree_only_copy.jpg', shaTreeInternal, 7000);
+    });
+
+    const copyOnly = buildExactDuplicateReport(db, [prefDir], { onlySameFolderCopyNames: true });
+    assert.equal(copyOnly.summary.filteredGroups, 2);
+    const copyShas = new Set(copyOnly.groups.map((g) => g.sha256));
+    assert.ok(copyShas.has(sha1));
+    assert.ok(copyShas.has(shaInternal));
+
+    const directReport = buildDuplicateFoldersReport(db, [prefDir], { includeSubtrees: false });
+    const mirrorEntry = directReport.folders.find((f) => f.folderPath === fullMirror);
+    assert.ok(mirrorEntry);
+    assert.equal(mirrorEntry.isFullyRedundant, true);
+    assert.equal(mirrorEntry.duplicateFiles, 2);
+    assert.equal(mirrorEntry.uniqueFiles, 0);
+    assert.equal(mirrorEntry.duplicatePercent, 100);
+    assert.ok(mirrorEntry.topCounterpartFolders.some((c) => c.folderPath === prefDir && c.isPreferred));
+
+    const partialEntry = directReport.folders.find((f) => f.folderPath === partialDir);
+    assert.ok(partialEntry);
+    assert.equal(partialEntry.isFullyRedundant, false);
+    assert.equal(partialEntry.duplicateFiles, 1);
+    assert.equal(partialEntry.uniqueFiles, 1);
+    assert.equal(partialEntry.duplicatePercent, 50);
+
+    assert.equal(
+      directReport.folders.some((f) => f.folderPath === internalOnlyDir),
+      false,
+    );
+
+    const byPercent = buildDuplicateFoldersReport(db, [prefDir], { sortBy: 'percent', onlyRedundant: true });
+    assert.ok(byPercent.folders.every((f) => f.isFullyRedundant));
+    const byCount = buildDuplicateFoldersReport(db, [prefDir], { sortBy: 'count', search: 'fullmirror' });
+    assert.equal(byCount.folders.length, 1);
+    assert.equal(byCount.folders[0].folderPath, fullMirror);
+
+    const treeReport = buildDuplicateFoldersReport(db, [prefDir], { includeSubtrees: true });
+    const phoneDumpEntry = treeReport.folders.find((f) => f.folderPath === treeRoot);
+    assert.ok(phoneDumpEntry);
+    assert.equal(phoneDumpEntry.subfolderCount, 2);
+    assert.equal(phoneDumpEntry.totalFiles, 4);
+    assert.equal(phoneDumpEntry.duplicateFiles, 2);
+    assert.equal(phoneDumpEntry.uniqueFiles, 2);
+    assert.equal(phoneDumpEntry.isFullyRedundant, false);
+
+    const mirrorPlan = planBulkDuplicateSoftDelete(db, [prefDir], {
+      mode: 'folder',
+      folderPath: fullMirror,
+      includeSubtrees: false,
+    });
+    assert.equal(mirrorPlan.fileCount, 2);
+    assert.equal(mirrorPlan.preferredFolderFileCount, 0);
+
+    const partialPlan = planBulkDuplicateSoftDelete(db, [prefDir], {
+      mode: 'folder',
+      folderPath: partialDir,
+      includeSubtrees: false,
+    });
+    assert.equal(partialPlan.fileCount, 1);
+    assert.equal(partialPlan.paths[0], path.join(partialDir, 'clip.mp4'));
+
+    const internalPlan = planBulkDuplicateSoftDelete(db, [prefDir], {
+      mode: 'folder',
+      folderPath: internalOnlyDir,
+      includeSubtrees: false,
+    });
+    assert.equal(internalPlan.fileCount, 0);
+
+    const treePlan = planBulkDuplicateSoftDelete(db, [prefDir], {
+      mode: 'folder',
+      folderPath: treeRoot,
+      includeSubtrees: true,
+    });
+    assert.equal(treePlan.fileCount, 2);
+    assert.equal(
+      treePlan.paths.some((p) => p.includes('subtree_only')),
+      false,
+    );
+
+    const pairPlan = planBulkDuplicateSoftDelete(db, [prefDir], {
+      mode: 'folder-pair',
+      keepFolder: prefDir,
+      deleteFolder: fullMirror,
+    });
+    assert.equal(pairPlan.fileCount, 2);
+
+    const reversePairPlan = planBulkDuplicateSoftDelete(db, [prefDir], {
+      mode: 'folder-pair',
+      keepFolder: fullMirror,
+      deleteFolder: prefDir,
+    });
+    assert.equal(reversePairPlan.fileCount, 3);
+    assert.equal(reversePairPlan.preferredFolderFileCount, 3);
+    assert.equal(reversePairPlan.warnings.length, 1);
+
+    const copyMatchPlan = planBulkDuplicateSoftDelete(db, [prefDir], {
+      mode: 'all-matching',
+      onlySameFolderCopyNames: true,
+    });
+    assert.equal(copyMatchPlan.fileCount, 2);
+    assert.ok(copyMatchPlan.paths.every((p) => hasCopyLikeName(path.basename(p))));
+
+    const prefMatchPlan = planBulkDuplicateSoftDelete(db, [prefDir], {
+      mode: 'all-matching',
+      onlyWithPreferred: true,
+    });
+    assert.equal(prefMatchPlan.preferredFolderFileCount, 0);
+    assert.equal(prefMatchPlan.fileCount, 5);
+
+    const allMatchPlan = planBulkDuplicateSoftDelete(db, [prefDir], { mode: 'all-matching' });
+    assert.ok(allMatchPlan.fileCount >= 7);
+
+    const manyPreferred = [prefDir];
+    for (let i = 0; i < 105; i += 1) {
+      manyPreferred.push(path.join(tempRoot, `extra-${i}`));
+    }
+    const jsCopyReport = buildExactDuplicateReport(db, manyPreferred, {
+      onlyWithPreferred: true,
+      onlySameFolderCopyNames: true,
+    });
+    assert.equal(jsCopyReport.summary.filteredGroups, 1);
+    const jsPrefPlan = planBulkDuplicateSoftDelete(db, manyPreferred, {
+      mode: 'all-matching',
+      onlyWithPreferred: true,
+    });
+    assert.equal(jsPrefPlan.fileCount, prefMatchPlan.fileCount);
+
+    assert.throws(() => planBulkDuplicateSoftDelete(db, [prefDir], { mode: 'folder', folderPath: '' }), /folderPath/);
+    assert.throws(
+      () => planBulkDuplicateSoftDelete(db, [prefDir], { mode: 'folder-pair', keepFolder: prefDir, deleteFolder: prefDir }),
+      /different folders/,
+    );
+    assert.throws(
+      () => planBulkDuplicateSoftDelete(db, [prefDir], { mode: 'folder-pair', keepFolder: prefDir, deleteFolder: '' }),
+      /keepFolder and deleteFolder are required/,
+    );
+    assert.throws(() => planBulkDuplicateSoftDelete(db, [prefDir], { mode: 'unknown' }), /mode must be/);
+  } finally {
+    db.close();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('Stage 1 edge cases cover 3-level wrapper pruning, subtree redundant-byte dedup, containsPreferred, legacy has_copy_name migration, pairSearch/pagination, 21-folder cap, and planToken determinism', async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-stage1-edge-'));
+  const dbPath = path.join(tempRoot, 'companion.sqlite');
+  let db = null;
+
+  try {
+    const emptyDb = new CompanionDatabase(path.join(tempRoot, 'empty.sqlite'));
+    try {
+      const emptyFolders = buildDuplicateFoldersReport(emptyDb, [], { includeSubtrees: true });
+      assert.equal(emptyFolders.summary.totalFoldersWithDuplicates, 0);
+      assert.equal(emptyFolders.summary.totalPairs, 0);
+      assert.equal(emptyFolders.folders.length, 0);
+      assert.equal(emptyFolders.pairs.length, 0);
+      assert.deepEqual(
+        emptyDb.queryMatchingExactDuplicateHashes('source', { onlyWithPreferred: true, preferredPrefixes: [] }),
+        [],
+      );
+      const emptyPlan = planBulkDuplicateSoftDelete(emptyDb, [], { mode: 'all-matching' });
+      assert.equal(emptyPlan.fileCount, 0);
+      assert.equal(typeof emptyPlan.planToken, 'string');
+    } finally {
+      emptyDb.close();
+    }
+
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE indexed_files (
+        scope TEXT NOT NULL,
+        path_key TEXT NOT NULL,
+        path TEXT NOT NULL,
+        root_key TEXT NOT NULL,
+        root_path TEXT NOT NULL,
+        relative_path TEXT NOT NULL,
+        file_name TEXT NOT NULL,
+        ext TEXT NOT NULL,
+        media_type TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        mtime_ms INTEGER NOT NULL,
+        birthtime_ms INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        last_seen_scan_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (scope, path_key)
+      );
+    `);
+    const legacyDir = path.join(tempRoot, 'LegacyCopyDir');
+    const legacyOrig = path.join(legacyDir, 'old.jpg');
+    const legacyCopy = path.join(legacyDir, 'old (1).jpg');
+    const ins = raw.prepare(`
+      INSERT INTO indexed_files (
+        scope, path_key, path, root_key, root_path, relative_path, file_name, ext, media_type,
+        size, mtime_ms, birthtime_ms, sha256, last_seen_scan_id, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    ins.run(
+      'source',
+      legacyOrig,
+      legacyOrig,
+      legacyDir,
+      legacyDir,
+      'old.jpg',
+      'old.jpg',
+      '.jpg',
+      'image',
+      2500,
+      1000,
+      1000,
+      'a'.repeat(64),
+      'legacy',
+      '2026-01-01T00:00:00.000Z',
+    );
+    ins.run(
+      'source',
+      legacyCopy,
+      legacyCopy,
+      legacyDir,
+      legacyDir,
+      'old (1).jpg',
+      'old (1).jpg',
+      '.jpg',
+      'image',
+      2500,
+      1000,
+      1000,
+      'a'.repeat(64),
+      'legacy',
+      '2026-01-01T00:00:00.000Z',
+    );
+    raw.close();
+
+    db = new CompanionDatabase(dbPath);
+    const legacyCopyRes = buildExactDuplicateReport(db, [], { onlySameFolderCopyNames: true });
+    assert.equal(legacyCopyRes.summary.filteredGroups, 1);
+    assert.equal(legacyCopyRes.groups[0].sha256, 'a'.repeat(64));
+
+    db.db.exec('UPDATE indexed_files SET has_copy_name = -1');
+    db.close();
+    db = new CompanionDatabase(dbPath);
+    const healedCopyRes = buildExactDuplicateReport(db, [], { onlySameFolderCopyNames: true });
+    assert.equal(healedCopyRes.summary.filteredGroups, 1);
+
+    db.touchFileScan('source', legacyOrig, 'touched-scan', legacyDir, 'old.jpg');
+    const touchedRow = db.db
+      .prepare('SELECT file_name, has_copy_name FROM indexed_files WHERE scope = ? AND path = ?')
+      .get('source', legacyOrig);
+    assert.equal(touchedRow.file_name, 'old.jpg');
+    assert.equal(touchedRow.has_copy_name, 0);
+
+    const addFile = (rootPath, dirPath, fileName, sha256, size, mediaType = 'image') => {
+      const filePath = path.join(dirPath, fileName);
+      db.upsertFile({
+        path: filePath,
+        scope: 'source',
+        rootPath,
+        relativePath: path.relative(rootPath, filePath),
+        fileName,
+        ext: path.extname(fileName),
+        mediaType,
+        size,
+        mtimeMs: 1_700_000_000_000,
+        birthtimeMs: 1_700_000_000_000,
+        sha256,
+        scanId: 'edge-scan',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      });
+    };
+
+    const mainRoot = path.join(tempRoot, 'MainRoot');
+    const prefSub = path.join(mainRoot, 'KeepHere');
+    const otherSub = path.join(mainRoot, 'OtherSub');
+    const wrapRoot = path.join(tempRoot, 'WrapRoot');
+    const wrapA = path.join(wrapRoot, 'LevelA');
+    const wrapB = path.join(wrapA, 'LevelB');
+    const wrapC = path.join(wrapB, 'LevelC');
+    const multiRedundantRoot = path.join(tempRoot, 'RedundantTree');
+    const redChild1 = path.join(multiRedundantRoot, 'Child1');
+    const redChild2 = path.join(multiRedundantRoot, 'Child2');
+    const copyOnlyDir = path.join(tempRoot, 'OnlyCopyNamed');
+
+    const shaWrap = 'b'.repeat(64);
+    const shaRed1 = 'c'.repeat(64);
+    const shaRed2 = 'd'.repeat(64);
+    const shaFanout = 'e'.repeat(64);
+
+    db.runInTransaction(() => {
+      addFile(mainRoot, prefSub, 'wrap.jpg', shaWrap, 4000);
+      addFile(mainRoot, prefSub, 'r1.jpg', shaRed1, 1000);
+      addFile(mainRoot, otherSub, 'r2.jpg', shaRed2, 2000);
+
+      addFile(wrapRoot, wrapC, 'wrap.jpg', shaWrap, 4000);
+
+      addFile(multiRedundantRoot, redChild1, 'r1.jpg', shaRed1, 1000);
+      addFile(multiRedundantRoot, redChild2, 'r2.jpg', shaRed2, 2000);
+
+      addFile(copyOnlyDir, copyOnlyDir, 'old (2).jpg', 'a'.repeat(64), 2500);
+      addFile(copyOnlyDir, copyOnlyDir, 'old (3).jpg', 'a'.repeat(64), 2500);
+
+      for (let i = 0; i < 21; i += 1) {
+        const fanDir = path.join(tempRoot, 'Fanout', `Dir${i}`);
+        addFile(path.join(tempRoot, 'Fanout'), fanDir, 'fan.jpg', shaFanout, 500);
+      }
+    });
+
+    const treeReport = buildDuplicateFoldersReport(db, [prefSub], { includeSubtrees: true, limit: 200, pairLimit: 200 });
+    assert.equal(
+      treeReport.folders.some((f) => f.folderPath === wrapRoot),
+      false,
+    );
+    assert.equal(
+      treeReport.folders.some((f) => f.folderPath === wrapA),
+      false,
+    );
+    assert.equal(
+      treeReport.folders.some((f) => f.folderPath === wrapB),
+      false,
+    );
+    assert.equal(
+      treeReport.folders.some((f) => f.folderPath === wrapC),
+      true,
+    );
+
+    const mainRootEntry = treeReport.folders.find((f) => f.folderPath === mainRoot);
+    assert.ok(mainRootEntry);
+    assert.equal(mainRootEntry.isPreferred, false);
+    assert.equal(mainRootEntry.containsPreferred, true);
+
+    const redRootOnly = buildDuplicateFoldersReport(db, [prefSub], {
+      includeSubtrees: true,
+      search: 'redundanttree',
+    });
+    assert.ok(redRootOnly.folders.some((f) => f.folderPath === multiRedundantRoot && f.isFullyRedundant));
+    assert.ok(redRootOnly.folders.some((f) => f.folderPath === redChild1 && f.isFullyRedundant));
+    assert.ok(redRootOnly.folders.some((f) => f.folderPath === redChild2 && f.isFullyRedundant));
+    const fanoutBytes = 21 * 500;
+    const expectedNonNestedRedundantBytes = 5000 + 5000 + 4000 + 3000 + (4000 + 1000 + 2000) + fanoutBytes;
+    assert.equal(treeReport.summary.totalRedundantBytes, expectedNonNestedRedundantBytes);
+
+    assert.equal(
+      treeReport.pairs.some((p) => p.folderA.includes('Fanout') && p.folderB.includes('Fanout')),
+      false,
+    );
+
+    const bySize = buildDuplicateFoldersReport(db, [prefSub], { sortBy: 'size', limit: 200 });
+    assert.ok(bySize.folders.length >= 2);
+    for (let i = 1; i < bySize.folders.length; i += 1) {
+      assert.ok(bySize.folders[i - 1].duplicateBytes >= bySize.folders[i].duplicateBytes);
+    }
+
+    const byCount = buildDuplicateFoldersReport(db, [prefSub], { sortBy: 'count', limit: 200 });
+    assert.ok(byCount.folders.length >= 2);
+    for (let i = 1; i < byCount.folders.length; i += 1) {
+      assert.ok(byCount.folders[i - 1].duplicateFiles >= byCount.folders[i].duplicateFiles);
+    }
+
+    const page1 = buildDuplicateFoldersReport(db, [prefSub], { limit: 2, offset: 0, pairLimit: 1, pairOffset: 0 });
+    assert.equal(page1.folders.length, 2);
+    assert.equal(page1.summary.hasMore, true);
+    assert.equal(page1.pairs.length, 1);
+    assert.equal(page1.summary.hasMorePairs, true);
+
+    const pairFiltered = buildDuplicateFoldersReport(db, [prefSub], {
+      search: 'nonexistent-folder-xyz',
+      pairSearch: 'Child1',
+      pairLimit: 10,
+      pairOffset: 0,
+    });
+    assert.equal(pairFiltered.folders.length, 0);
+    assert.equal(pairFiltered.summary.totalPairs, page1.summary.totalPairs);
+    assert.equal(pairFiltered.summary.filteredPairs, 1);
+    assert.equal(pairFiltered.pairs.length, 1);
+
+    const copyNamePlan = planBulkDuplicateSoftDelete(db, [prefSub], {
+      mode: 'all-matching',
+      onlySameFolderCopyNames: true,
+    });
+    assert.equal(
+      copyNamePlan.paths.some((p) => p.startsWith(copyOnlyDir)),
+      false,
+    );
+    assert.equal(copyNamePlan.paths.includes(path.join(legacyDir, 'old (1).jpg')), true);
+
+    const planA = planBulkDuplicateSoftDelete(db, [prefSub], {
+      mode: 'folder',
+      folderPath: multiRedundantRoot,
+      includeSubtrees: true,
+      softDeleteMode: 'quarantine',
+    });
+    const planB = planBulkDuplicateSoftDelete(db, [prefSub], {
+      mode: 'folder',
+      folderPath: multiRedundantRoot,
+      includeSubtrees: true,
+      softDeleteMode: 'quarantine',
+    });
+    const planRecycle = planBulkDuplicateSoftDelete(db, [prefSub], {
+      mode: 'folder',
+      folderPath: multiRedundantRoot,
+      includeSubtrees: true,
+      softDeleteMode: 'recycle-bin',
+    });
+    assert.equal(planA.planToken, planB.planToken);
+    assert.notEqual(planA.planToken, planRecycle.planToken);
+    assert.equal(planA.expectedSha256ByPath.size, planA.fileCount);
+    assert.match(planA.keptSafeguard, /based on current scan index/);
+
+    const manyPref = [prefSub];
+    for (let i = 0; i < 105; i += 1) {
+      manyPref.push(path.join(tempRoot, `pad-pref-${i}`));
+    }
+    const sqlCombined = planBulkDuplicateSoftDelete(db, [prefSub], {
+      mode: 'all-matching',
+      onlyWithPreferred: true,
+      onlyCrossFolder: true,
+      mediaType: 'image',
+      search: 'r1',
+    });
+    const jsCombined = planBulkDuplicateSoftDelete(db, manyPref, {
+      mode: 'all-matching',
+      onlyWithPreferred: true,
+      onlyCrossFolder: true,
+      mediaType: 'image',
+      search: 'r1',
+    });
+    assert.equal(jsCombined.fileCount, sqlCombined.fileCount);
+    assert.equal(jsCombined.planToken, sqlCombined.planToken);
+  } finally {
+    if (db) {
+      db.close();
+    }
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+

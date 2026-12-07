@@ -94,6 +94,21 @@
           <button type="button" class="btn btn-danger btn-sm" id="btn-cancel-copy">Cancel Copy</button>
         </div>
 
+        <div id="bulk-delete-banner" class="scan-banner hidden">
+          <div class="scan-banner-info">
+            <strong id="bulk-delete-banner-title">Bulk soft-deleting duplicates...</strong>
+            <progress
+              id="bulk-delete-progress-bar"
+              class="scan-progress-bar"
+              max="100"
+              value="0"
+              aria-labelledby="bulk-delete-banner-title"
+            ></progress>
+            <span id="bulk-delete-banner-detail" class="scan-banner-detail mono"></span>
+          </div>
+          <button type="button" class="btn btn-danger btn-sm" id="btn-cancel-bulk-delete">Cancel</button>
+        </div>
+
         <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
 
         <section id="tab-overview" class="tab-panel active">
@@ -146,40 +161,126 @@
             </div>
             <div class="header-actions">
               <button type="button" class="btn btn-secondary" id="btn-refresh-exact">Refresh</button>
+              <button type="button" class="btn btn-secondary" id="btn-bulk-clean-matching">Bulk Clean All Matching…</button>
               <button type="button" class="btn btn-danger" id="btn-soft-delete-all-suggested">Soft-Delete Unchecked Extras</button>
             </div>
           </header>
 
-          <div class="toolbar card">
-            <input type="text" id="exact-search" class="input" aria-label="Filter exact duplicates" placeholder="Filter by filename, folder path, or SHA-256..." />
-            <select id="exact-media-type" class="input input-sm" aria-label="Filter media type">
-              <option value="all">All Media</option>
-              <option value="image">Images Only</option>
-              <option value="video">Videos Only</option>
-            </select>
-            <select id="exact-page-size" class="input input-sm page-size-select" aria-label="Groups per page">
-              <option value="25">25 / page</option>
-              <option value="50" selected>50 / page</option>
-              <option value="100">100 / page</option>
-            </select>
-            <label class="checkbox-label">
-              <input type="checkbox" id="exact-only-preferred" />
-              <span>Has copy in preferred folder</span>
-            </label>
-            <label class="checkbox-label">
-              <input type="checkbox" id="exact-only-cross" />
-              <span>Spans multiple folders</span>
-            </label>
-            <label class="checkbox-label">
-              <input type="checkbox" id="exact-show-previews" checked />
-              <span>Show previews</span>
-            </label>
+          <div class="subtabs" id="exact-subtabs-list" role="tablist" aria-label="Exact duplicate views">
+            <button
+              type="button"
+              class="subtab exact-subtab active"
+              id="exact-tab-groups"
+              role="tab"
+              aria-selected="true"
+              aria-controls="exact-view-groups"
+              tabindex="0"
+              data-exact-view="groups"
+            >
+              Individual Groups
+            </button>
+            <button
+              type="button"
+              class="subtab exact-subtab"
+              id="exact-tab-folders"
+              role="tab"
+              aria-selected="false"
+              aria-controls="exact-view-folders"
+              tabindex="-1"
+              data-exact-view="folders"
+            >
+              Duplicate Folders (<span id="exact-folders-badge">0</span>)
+            </button>
+            <button
+              type="button"
+              class="subtab exact-subtab"
+              id="exact-tab-pairs"
+              role="tab"
+              aria-selected="false"
+              aria-controls="exact-view-pairs"
+              tabindex="-1"
+              data-exact-view="pairs"
+            >
+              Overlapping Folder Pairs (<span id="exact-pairs-badge">0</span>)
+            </button>
           </div>
 
-          <div id="exact-summary-bar" class="summary-strip" role="status" aria-live="polite"></div>
-          <div id="exact-groups-list" class="groups-stack"></div>
-          <div id="exact-pagination" class="pagination-bar hidden">
-            <button type="button" class="btn btn-secondary" id="btn-exact-load-more">Load More Groups</button>
+          <div id="exact-view-groups" class="exact-view active" role="tabpanel" aria-labelledby="exact-tab-groups">
+            <div class="toolbar card">
+              <input type="text" id="exact-search" class="input" aria-label="Filter exact duplicates" placeholder="Filter by filename, folder path, or SHA-256..." />
+              <select id="exact-media-type" class="input input-sm" aria-label="Filter media type">
+                <option value="all">All Media</option>
+                <option value="image">Images Only</option>
+                <option value="video">Videos Only</option>
+              </select>
+              <select id="exact-page-size" class="input input-sm page-size-select" aria-label="Groups per page">
+                <option value="25">25 / page</option>
+                <option value="50" selected>50 / page</option>
+                <option value="100">100 / page</option>
+              </select>
+              <label class="checkbox-label">
+                <input type="checkbox" id="exact-only-preferred" />
+                <span>Has copy in preferred folder</span>
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="exact-only-cross" />
+                <span>Spans multiple folders</span>
+              </label>
+              <label
+                class="checkbox-label"
+                title="Examples: IMG_1 (1).jpg, photo - Copy.jpg, pic_copy.jpg, Copy of photo.jpg"
+              >
+                <input type="checkbox" id="exact-only-copy-names" />
+                <span>Same-folder copy names</span>
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="exact-show-previews" checked />
+                <span>Show previews</span>
+              </label>
+            </div>
+
+            <div id="exact-summary-bar" class="summary-strip" role="status" aria-live="polite"></div>
+            <div id="exact-groups-list" class="groups-stack"></div>
+            <div id="exact-pagination" class="pagination-bar hidden">
+              <button type="button" class="btn btn-secondary" id="btn-exact-load-more">Load More Groups</button>
+            </div>
+          </div>
+
+          <div id="exact-view-folders" class="exact-view" role="tabpanel" aria-labelledby="exact-tab-folders">
+            <div class="toolbar card">
+              <input type="text" id="folders-search" class="input" aria-label="Filter duplicate folders" placeholder="Filter by folder path..." />
+              <select id="folders-sort" class="input input-sm" aria-label="Sort duplicate folders">
+                <option value="bytes">Sort: Recommended (100% Redundant First)</option>
+                <option value="size">Sort: Largest Reclaimable Size</option>
+                <option value="percent">Sort: Redundancy %</option>
+                <option value="count">Sort: Duplicate File Count</option>
+              </select>
+              <label class="checkbox-label">
+                <input type="checkbox" id="folders-include-subtrees" />
+                <span>Include subfolders (tree rollup)</span>
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="folders-only-redundant" />
+                <span>100% redundant only</span>
+              </label>
+            </div>
+
+            <div id="folders-summary-bar" class="summary-strip" role="status" aria-live="polite"></div>
+            <div id="folders-list" class="groups-stack"></div>
+            <div id="folders-pagination" class="pagination-bar hidden">
+              <button type="button" class="btn btn-secondary" id="btn-folders-load-more">Load More Folders</button>
+            </div>
+          </div>
+
+          <div id="exact-view-pairs" class="exact-view" role="tabpanel" aria-labelledby="exact-tab-pairs">
+            <div class="toolbar card">
+              <input type="text" id="pairs-search" class="input" aria-label="Filter overlapping folder pairs" placeholder="Filter folder pairs by path..." />
+            </div>
+            <div id="pairs-summary-bar" class="summary-strip" role="status" aria-live="polite"></div>
+            <div id="pairs-list" class="groups-stack"></div>
+            <div id="pairs-pagination" class="pagination-bar hidden">
+              <button type="button" class="btn btn-secondary" id="btn-pairs-load-more">Load More Folder Pairs</button>
+            </div>
           </div>
         </section>
 
@@ -491,6 +592,7 @@
           <button type="button" class="btn btn-ghost btn-sm" id="confirm-modal-close" aria-label="Close confirmation">✕</button>
         </div>
         <div class="confirm-body">
+          <div id="confirm-modal-warning" class="status-banner status-warn hidden" role="alert"></div>
           <p id="confirm-modal-message"></p>
           <p id="confirm-modal-detail" class="muted mono hidden"></p>
         </div>

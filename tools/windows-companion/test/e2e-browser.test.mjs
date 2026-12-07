@@ -845,3 +845,297 @@ test(
     }
   },
 );
+
+test(
+  'browser E2E covers Duplicate Folders, subtree rollup, Overlapping Folder Pairs, Same-folder copy names, and Bulk Clean All Matching with Dry-Run Preview and Undo Batch',
+  { skip: !findBrowserBinary() },
+  async () => {
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-e2e-stage1-'));
+    const dataDir = path.join(tempRoot, 'data');
+    const prefDir = path.join(tempRoot, 'Preferred', '2023');
+    const downloadsRoot = path.join(tempRoot, 'Downloads');
+    const fullMirrorDir = path.join(downloadsRoot, 'FullMirror');
+    const partialDumpDir = path.join(downloadsRoot, 'PartialDump');
+    const treeSub1 = path.join(downloadsRoot, 'TreeDump', 'Sub1');
+    const treeSub2 = path.join(downloadsRoot, 'TreeDump', 'Sub2');
+
+    await mkdir(prefDir, { recursive: true });
+    await mkdir(fullMirrorDir, { recursive: true });
+    await mkdir(partialDumpDir, { recursive: true });
+    await mkdir(treeSub1, { recursive: true });
+    await mkdir(treeSub2, { recursive: true });
+
+    const p1 = Buffer.concat([VALID_PNG_1X1, Buffer.from('stage1-img-1')]);
+    const p2 = Buffer.concat([VALID_PNG_1X1, Buffer.from('stage1-img-2')]);
+    const p3 = Buffer.concat([VALID_PNG_1X1, Buffer.from('stage1-img-3')]);
+    const pUnique = Buffer.concat([VALID_PNG_1X1, Buffer.from('stage1-unique-only')]);
+
+    const prefImg1 = path.join(prefDir, 'img_1.png');
+    const prefImg1Copy = path.join(prefDir, 'img_1 (1).png');
+    const prefImg2 = path.join(prefDir, 'img_2.png');
+    const prefImg3 = path.join(prefDir, 'img_3.png');
+
+    await writeFile(prefImg1, p1);
+    await writeFile(prefImg1Copy, p1);
+    await writeFile(prefImg2, p2);
+    await writeFile(prefImg3, p3);
+
+    const mirror1 = path.join(fullMirrorDir, 'img_1.png');
+    const mirror2 = path.join(fullMirrorDir, 'img_2.png');
+    const mirror3 = path.join(fullMirrorDir, 'img_3.png');
+    await writeFile(mirror1, p1);
+    await writeFile(mirror2, p2);
+    await writeFile(mirror3, p3);
+
+    const partialDup = path.join(partialDumpDir, 'img_2.png');
+    const partialUnique = path.join(partialDumpDir, 'unique_keep.png');
+    await writeFile(partialDup, p2);
+    await writeFile(partialUnique, pUnique);
+
+    const treeFile1 = path.join(treeSub1, 'img_1.png');
+    const treeFile2 = path.join(treeSub2, 'img_3.png');
+    await writeFile(treeFile1, p1);
+    await writeFile(treeFile2, p3);
+
+    const app = createCompanionApp({ dataDir });
+    const { port } = await app.start(0, '127.0.0.1');
+    const baseUrl = `http://127.0.0.1:${port}`;
+    let page = null;
+
+    try {
+      await fetch(`${baseUrl}/api/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sourceFolders: [path.join(tempRoot, 'Preferred'), downloadsRoot],
+          preferredFolders: [path.join(tempRoot, 'Preferred')],
+        }),
+      });
+      await fetch(`${baseUrl}/api/scan?wait=true`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'source' }),
+      });
+
+      page = await launchBrowserPage(baseUrl);
+      await page.waitFor("document.querySelector('#nav-badge-exact').innerText.trim() === '3'", 10_000);
+
+      await page.click('[data-tab="exact-duplicates"]');
+      await page.waitFor("document.querySelectorAll('#exact-groups-list .dup-group').length === 3", 10_000);
+      await page.waitFor("Number(document.querySelector('#exact-folders-badge').innerText.trim()) >= 4", 10_000);
+
+      await page.click('#exact-only-copy-names');
+      await page.waitFor("document.querySelectorAll('#exact-groups-list .dup-group').length === 1", 10_000);
+
+      await page.click('#btn-bulk-clean-matching');
+      await page.waitFor("!document.querySelector('#confirm-modal').classList.contains('hidden')", 10_000);
+      const copyPlanMsg = await page.getText('#confirm-modal-message');
+      assert.ok(copyPlanMsg.includes('1 file(s)'));
+      assert.ok(copyPlanMsg.includes('Guaranteed (based on current scan index): at least 1 byte-identical copy'));
+      assert.ok(copyPlanMsg.includes('Uses automatic keep rules'));
+      const copyWarnVisible = await page.evaluate(
+        "!document.querySelector('#confirm-modal-warning').classList.contains('hidden')",
+      );
+      assert.equal(copyWarnVisible, true);
+      await page.click('#confirm-modal-ok');
+      await page.waitFor("document.querySelector('#toast-container').innerText.includes('Undo Batch')", 10_000);
+      assert.equal(await fileExists(prefImg1Copy), false);
+      assert.equal(await fileExists(prefImg1), true);
+
+      await page.click('#toast-container .toast-action-btn');
+      await page.waitFor(
+        "document.querySelector('#toast-container').innerText.includes('Restored 1 file(s)')",
+        10_000,
+      );
+      assert.equal(await fileExists(prefImg1Copy), true);
+
+      await page.click('#btn-bulk-clean-matching');
+      await page.waitFor("!document.querySelector('#confirm-modal').classList.contains('hidden')", 10_000);
+      await page.click('#confirm-modal-ok');
+      await page.waitFor("document.querySelector('#toast-container').innerText.includes('Bulk soft-deleted 1 file(s)')", 10_000);
+      assert.equal(await fileExists(prefImg1Copy), false);
+
+      await page.evaluate(`(() => {
+        const groupsTab = document.getElementById('exact-tab-groups');
+        groupsTab.focus();
+        groupsTab.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      })()`);
+      await page.waitFor("document.querySelector('#folders-list').textContent.includes('FullMirror')", 10_000);
+      assert.equal(await page.evaluate("document.getElementById('exact-tab-folders').getAttribute('tabindex')"), '0');
+      assert.equal(await page.evaluate("document.getElementById('exact-tab-groups').getAttribute('tabindex')"), '-1');
+      assert.ok(await page.evaluate("document.querySelector('#folders-list').textContent.includes('100% Redundant')"));
+      assert.ok(await page.evaluate("document.querySelector('#folders-list').textContent.includes('1 unique kept')"));
+
+      await page.evaluate(`(() => {
+        const btn = document.querySelector('#folders-list .folder-sample-thumb[data-preview-url]');
+        if (btn) btn.click();
+      })()`);
+      await page.waitFor("!document.querySelector('#lightbox').classList.contains('hidden')", 10_000);
+      await page.click('#lightbox-close');
+      await page.waitFor("document.querySelector('#lightbox').classList.contains('hidden')", 10_000);
+
+      await page.evaluate(
+        `document.querySelector('.btn-clean-folder[data-folder-path=' + JSON.stringify(${JSON.stringify(prefDir)}) + ']').click()`,
+      );
+      await page.waitFor("!document.querySelector('#confirm-modal').classList.contains('hidden')", 10_000);
+      const prefWarnText = await page.getText('#confirm-modal-warning');
+      assert.ok(prefWarnText.includes('Preferred Folders'));
+      await page.click('#confirm-modal-cancel');
+      await page.waitFor("document.querySelector('#confirm-modal').classList.contains('hidden')", 10_000);
+      await page.waitFor(
+        `document.activeElement === document.querySelector('.btn-clean-folder[data-folder-path=' + JSON.stringify(${JSON.stringify(prefDir)}) + ']')`,
+        10_000,
+      );
+
+      await page.setValue('#folders-search', 'no-such-folder-match');
+      await page.waitFor("document.querySelectorAll('#folders-list .btn-clear-folder-filters').length === 1", 10_000);
+      await page.click('#folders-list .btn-clear-folder-filters');
+      await page.waitFor("document.querySelector('#folders-list').textContent.includes('FullMirror')", 10_000);
+
+      await page.evaluate(`(() => {
+        const sel = document.getElementById('folders-sort');
+        sel.value = 'size';
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      await page.waitFor("document.querySelectorAll('#folders-list .btn-clean-folder').length >= 4", 10_000);
+
+      await page.click('#folders-only-redundant');
+      await page.waitFor(
+        `document.querySelector('.btn-clean-folder[data-folder-path=' + JSON.stringify(${JSON.stringify(fullMirrorDir)}) + ']') !== null && document.querySelector('.btn-clean-folder[data-folder-path=' + JSON.stringify(${JSON.stringify(partialDumpDir)}) + ']') === null`,
+        10_000,
+      );
+      await page.click('#folders-only-redundant');
+      await page.waitFor(
+        `document.querySelector('.btn-clean-folder[data-folder-path=' + JSON.stringify(${JSON.stringify(partialDumpDir)}) + ']') !== null`,
+        10_000,
+      );
+
+      await page.click('#folders-include-subtrees');
+      await page.waitFor("document.querySelector('#folders-list').textContent.includes('2 folders in tree')", 10_000);
+      await page.click('#folders-include-subtrees');
+      await page.waitFor(
+        "document.querySelectorAll('#folders-list .btn-clean-folder').length > 0 && !document.querySelector('#folders-list').textContent.includes('2 folders in tree')",
+        10_000,
+      );
+
+      await page.evaluate(
+        `document.querySelector('.btn-clean-folder[data-folder-path=' + JSON.stringify(${JSON.stringify(fullMirrorDir)}) + ']').click()`,
+      );
+      await page.waitFor("!document.querySelector('#confirm-modal').classList.contains('hidden')", 10_000);
+      const mirrorMsg = await page.getText('#confirm-modal-message');
+      assert.ok(mirrorMsg.includes('3 file(s)'));
+      await page.click('#confirm-modal-ok');
+      await page.waitFor("!document.querySelector('#folders-list').textContent.includes('FullMirror')", 10_000);
+      assert.equal(await fileExists(mirror1), false);
+      assert.equal(await fileExists(mirror2), false);
+      assert.equal(await fileExists(mirror3), false);
+
+      await page.evaluate(
+        `document.querySelector('.btn-clean-folder[data-folder-path=' + JSON.stringify(${JSON.stringify(partialDumpDir)}) + ']').click()`,
+      );
+      await page.waitFor("!document.querySelector('#confirm-modal').classList.contains('hidden')", 10_000);
+      await page.click('#confirm-modal-ok');
+      await page.waitFor("!document.querySelector('#folders-list').textContent.includes('PartialDump')", 10_000);
+      assert.equal(await fileExists(partialDup), false);
+      assert.equal(await fileExists(partialUnique), true);
+
+      await page.click('[data-exact-view="pairs"]');
+      await page.waitFor("document.querySelectorAll('#pairs-list .btn-clean-pair').length >= 2", 10_000);
+      assert.ok(await page.evaluate("document.querySelector('#pairs-list').textContent.includes('Preferred #1')"));
+
+      await page.setValue('#pairs-search', 'Sub1');
+      await page.waitFor("document.querySelectorAll('#pairs-list .folder-dup-card').length === 1", 10_000);
+      assert.equal(await page.evaluate("document.querySelector('#exact-pairs-badge').innerText.trim()"), '2');
+
+      await page.evaluate("document.querySelector('#pairs-list .btn-clean-pair').click()");
+      await page.waitFor("!document.querySelector('#confirm-modal').classList.contains('hidden')", 10_000);
+      await page.click('#confirm-modal-ok');
+      await page.waitFor("Number(document.querySelector('#exact-pairs-badge').innerText.trim()) === 1", 10_000);
+      assert.equal(await fileExists(treeFile1), false);
+      assert.equal(await fileExists(prefImg1), true);
+
+      await page.evaluate(`(() => {
+        const origFetch = window.fetch;
+        window.__origFetch = origFetch;
+        window.fetch = (url, opts) => {
+          if (String(url).startsWith('/api/duplicates/folders')) {
+            return Promise.reject(new Error('Simulated folder analysis outage'));
+          }
+          return origFetch(url, opts);
+        };
+      })()`);
+      await page.click('#btn-refresh-exact');
+      await page.waitFor(
+        "document.querySelector('#pairs-list').textContent.includes('Could not analyze overlapping folder pairs')",
+        10_000,
+      );
+      assert.equal(await page.evaluate("document.querySelector('#btn-refresh-exact').disabled"), false);
+      await page.evaluate(`(() => {
+        if (window.__origFetch) {
+          window.fetch = window.__origFetch;
+        }
+      })()`);
+
+      await page.evaluate(`(() => {
+        const origFetch = window.fetch;
+        window.__origFetch = origFetch;
+        window.fetch = (url, opts) => {
+          if (String(url) === '/api/soft-delete/status') {
+            return Promise.reject(new Error('Simulated poll disconnect'));
+          }
+          return origFetch(url, opts);
+        };
+        updateBulkDeleteBanner({
+          running: true,
+          cancelling: false,
+          mode: 'quarantine',
+          totalFiles: 10,
+          totalBytes: 1000,
+          summaryLabel: 'Simulated job',
+          progress: { processedFiles: 1, totalFiles: 10, deletedFiles: 1, errorCount: 0, completedBytes: 100, currentFile: 'a.png' },
+        });
+        startBulkDeletePolling();
+      })()`);
+      await page.waitFor(
+        "document.querySelector('#bulk-delete-banner').classList.contains('hidden') && document.querySelector('#toast-container').innerText.includes('Lost connection to companion server while polling bulk soft-delete progress')",
+        10_000,
+      );
+      await page.evaluate(`(() => {
+        if (window.__origFetch) {
+          window.fetch = window.__origFetch;
+        }
+      })()`);
+
+      for (let i = 0; i < 55; i += 1) {
+        const extraDir = path.join(downloadsRoot, `ExtraPageDir_${String(i).padStart(2, '0')}`);
+        await mkdir(extraDir, { recursive: true });
+        await writeFile(path.join(extraDir, 'img_3.png'), p3);
+      }
+      await fetch(`${baseUrl}/api/scan?wait=true`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'source' }),
+      });
+
+      await page.click('[data-exact-view="folders"]');
+      await page.waitFor(
+        "!document.querySelector('#folders-pagination').classList.contains('hidden') && document.querySelectorAll('#folders-list .folder-dup-card').length === 50",
+        10_000,
+      );
+      await page.click('#btn-folders-load-more');
+      await page.waitFor(
+        "document.querySelectorAll('#folders-list .folder-dup-card').length > 50 && document.querySelector('#folders-pagination').classList.contains('hidden')",
+        10_000,
+      );
+
+      assert.deepEqual(page.getDialogs(), []);
+      assert.deepEqual(page.getErrors(), []);
+    } finally {
+      if (page) {
+        await page.close();
+      }
+      await app.close();
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  },
+);

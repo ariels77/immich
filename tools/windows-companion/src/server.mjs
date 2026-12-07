@@ -15,7 +15,11 @@ import {
   validateConfigInput,
 } from './config.mjs';
 import { CompanionDatabase } from './database.mjs';
-import { buildExactDuplicateReport } from './duplicates.mjs';
+import {
+  buildDuplicateFoldersReport,
+  buildExactDuplicateReport,
+  planBulkDuplicateSoftDelete,
+} from './duplicates.mjs';
 import { assertDestinationInsideRoot, browseDirectory, resolveRealRoots } from './fs-utils.mjs';
 import { ImmichClient } from './immich-client.mjs';
 import { classifyMediaType, getExtension, getMimeType, isBrowserPreviewable } from './media.mjs';
@@ -370,6 +374,11 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
   let activeCopyJob = null;
   let activeCopyController = null;
   let activeCopyPromise = null;
+
+  let activeDeleteJob = null;
+  let activeDeleteController = null;
+  let activeDeletePromise = null;
+
   let activeSourceMutations = 0;
   let isClosing = false;
 
@@ -566,6 +575,106 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
     return jobPromise;
   }
 
+  function startBulkSoftDeleteJob({
+    paths,
+    expectedSha256ByPath = null,
+    config,
+    reason,
+    mode,
+    summaryLabel,
+    totalBytes,
+  }) {
+    const controller = new AbortController();
+    activeDeleteController = controller;
+    activeSourceMutations += 1;
+    const startedAt = new Date().toISOString();
+    activeDeleteJob = {
+      running: true,
+      cancelling: false,
+      startedAt,
+      lastUpdatedAt: startedAt,
+      summaryLabel,
+      mode: mode || config.softDeleteMode || 'quarantine',
+      totalFiles: paths.length,
+      totalBytes,
+      progress: {
+        batchId: null,
+        processedFiles: 0,
+        totalFiles: paths.length,
+        deletedFiles: 0,
+        errorCount: 0,
+        completedBytes: 0,
+        currentFile: '',
+      },
+      result: null,
+      error: null,
+    };
+
+    const jobPromise = (async () => {
+      try {
+        const result = await softDeleteFiles({
+          db,
+          paths,
+          expectedSha256ByPath,
+          config,
+          reason,
+          mode,
+          auditLogger,
+          signal: controller.signal,
+          onProgress: (progress) => {
+            if (activeDeleteJob) {
+              activeDeleteJob.progress = progress;
+              activeDeleteJob.lastUpdatedAt = new Date().toISOString();
+            }
+          },
+        });
+        const immichScan =
+          !isClosing && result.deleted.length > 0
+            ? await triggerImmichRescanIfEnabled(config)
+            : { immichScanTriggered: false, immichScanError: null };
+        const fullResult = {
+          batchId: result.batchId,
+          mode: result.mode,
+          deletedCount: result.deleted.length,
+          errorCount: result.errors.length,
+          errors: result.errors.slice(0, 20),
+          cancelled: Boolean(result.cancelled),
+          ...immichScan,
+        };
+        activeDeleteJob = {
+          ...activeDeleteJob,
+          running: false,
+          cancelling: false,
+          finishedAt: new Date().toISOString(),
+          lastUpdatedAt: new Date().toISOString(),
+          result: fullResult,
+        };
+        return fullResult;
+      } catch (error) {
+        activeDeleteJob = {
+          ...activeDeleteJob,
+          running: false,
+          cancelling: false,
+          finishedAt: new Date().toISOString(),
+          lastUpdatedAt: new Date().toISOString(),
+          error: error?.message ?? String(error),
+        };
+        throw error;
+      } finally {
+        activeSourceMutations = Math.max(0, activeSourceMutations - 1);
+        if (activeDeleteController === controller) {
+          activeDeleteController = null;
+        }
+        if (activeDeletePromise === jobPromise) {
+          activeDeletePromise = null;
+        }
+      }
+    })();
+
+    activeDeletePromise = jobPromise;
+    return jobPromise;
+  }
+
   async function triggerImmichRescanIfEnabled(config) {
     if (!config.autoScanImmichAfterDelete || !config.immichApiKey) {
       return { immichScanTriggered: false, immichScanError: null };
@@ -579,7 +688,7 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
     }
   }
 
-  async function reindexRestoredFile(filePath, config) {
+  async function reindexRestoredFile(filePath, config, knownSha256 = null) {
     const matchingRoot = config.sourceFolders.find((root) => isPathInside(filePath, root));
     if (!matchingRoot) {
       return;
@@ -589,7 +698,8 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
       return;
     }
     const info = await stat(filePath);
-    const sha256 = await hashFileSha256(filePath);
+    const sha256 =
+      typeof knownSha256 === 'string' && knownSha256.length > 0 ? knownSha256 : await hashFileSha256(filePath);
     db.upsertFile({
       path: filePath,
       scope: 'source',
@@ -772,6 +882,7 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
           activeScan,
           resumableScan,
           activeCopyJob,
+          activeDeleteJob,
           latestScans: db.getLatestScans(6),
           immich,
         });
@@ -894,6 +1005,7 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
         const mediaType = parsedUrl.searchParams.get('mediaType') || 'all';
         const onlyWithPreferred = parsedUrl.searchParams.get('onlyWithPreferred') === 'true';
         const onlyCrossFolder = parsedUrl.searchParams.get('onlyCrossFolder') === 'true';
+        const onlySameFolderCopyNames = parsedUrl.searchParams.get('onlySameFolderCopyNames') === 'true';
         const limit = parseClampedInt(parsedUrl.searchParams.get('limit'), 50, 1, 1000);
         const offset = parseClampedInt(parsedUrl.searchParams.get('offset'), 0, 0, 1_000_000);
         const report = buildExactDuplicateReport(db, config.preferredFolders, {
@@ -901,10 +1013,140 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
           mediaType,
           onlyWithPreferred,
           onlyCrossFolder,
+          onlySameFolderCopyNames,
           limit,
           offset,
         });
         sendJson(res, 200, report);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/duplicates/folders') {
+        const config = await configStore.load();
+        const includeSubtrees = parsedUrl.searchParams.get('includeSubtrees') === 'true';
+        const onlyRedundant = parsedUrl.searchParams.get('onlyRedundant') === 'true';
+        const search = parsedUrl.searchParams.get('search') || '';
+        const pairSearch = parsedUrl.searchParams.get('pairSearch') || '';
+        const rawSort = parsedUrl.searchParams.get('sortBy') || 'bytes';
+        const sortBy = rawSort === 'percent' || rawSort === 'count' || rawSort === 'size' ? rawSort : 'bytes';
+        const limit = parseClampedInt(parsedUrl.searchParams.get('limit'), 50, 1, 500);
+        const offset = parseClampedInt(parsedUrl.searchParams.get('offset'), 0, 0, 1_000_000);
+        const pairLimit = parseClampedInt(parsedUrl.searchParams.get('pairLimit'), 50, 1, 500);
+        const pairOffset = parseClampedInt(parsedUrl.searchParams.get('pairOffset'), 0, 0, 1_000_000);
+        const report = buildDuplicateFoldersReport(db, config.preferredFolders, {
+          includeSubtrees,
+          onlyRedundant,
+          search,
+          pairSearch,
+          sortBy,
+          limit,
+          offset,
+          pairLimit,
+          pairOffset,
+        });
+        sendJson(res, 200, report);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/duplicates/bulk-plan') {
+        const config = await configStore.load();
+        const body = await readJsonBody(req);
+        const deleteMode =
+          body.deleteMode === 'recycle-bin' || body.deleteMode === 'quarantine'
+            ? body.deleteMode
+            : config.softDeleteMode;
+        const plan = planBulkDuplicateSoftDelete(db, config.preferredFolders, {
+          ...body,
+          softDeleteMode: deleteMode,
+        });
+        const { paths: _paths, expectedSha256ByPath: _expectedSha256ByPath, ...publicPlan } = plan;
+        sendJson(res, 200, {
+          ...publicPlan,
+          softDeleteMode: deleteMode,
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/duplicates/bulk-soft-delete') {
+        const config = await configStore.load();
+        const body = await readJsonBody(req);
+        if (isClosing) {
+          sendError(res, 503, 'Server is shutting down');
+          return;
+        }
+        if (isScanActiveForScope('source')) {
+          sendError(res, 409, 'Cannot soft-delete files while a PC folder scan is running — wait or cancel the scan first');
+          return;
+        }
+        if (activeDeleteJob?.running) {
+          sendError(res, 409, 'A bulk soft-delete job is already running — wait or cancel it first');
+          return;
+        }
+        if (activeSourceMutations > 0) {
+          sendError(res, 409, 'Another soft-delete or restore operation is already in progress');
+          return;
+        }
+        const deleteMode =
+          body.deleteMode === 'recycle-bin' || body.deleteMode === 'quarantine'
+            ? body.deleteMode
+            : config.softDeleteMode;
+        if (deleteMode === 'recycle-bin' && process.platform !== 'win32') {
+          sendError(res, 400, 'Windows Recycle Bin soft-delete is only supported on Windows');
+          return;
+        }
+        const plan = planBulkDuplicateSoftDelete(db, config.preferredFolders, {
+          ...body,
+          softDeleteMode: deleteMode,
+        });
+        if (
+          typeof body.expectedPlanToken === 'string' &&
+          body.expectedPlanToken.length > 0 &&
+          plan.planToken !== body.expectedPlanToken
+        ) {
+          sendError(res, 409, 'Library or settings changed since preview — please review the updated plan');
+          return;
+        }
+        if (plan.fileCount === 0) {
+          sendJson(res, 200, {
+            started: false,
+            fileCount: 0,
+            message: 'No eligible duplicate files to soft-delete',
+          });
+          return;
+        }
+        const reason = `bulk-${plan.mode}`;
+        const jobPromise = startBulkSoftDeleteJob({
+          paths: plan.paths,
+          expectedSha256ByPath: plan.expectedSha256ByPath,
+          config,
+          reason,
+          mode: deleteMode,
+          summaryLabel: plan.summaryLabel,
+          totalBytes: plan.totalBytes,
+        });
+        if (parsedUrl.searchParams.get('wait') === 'true') {
+          const result = await jobPromise;
+          sendJson(res, 200, { started: true, ...result, activeDeleteJob });
+          return;
+        }
+        jobPromise.catch(() => {});
+        sendJson(res, 202, { started: true, activeDeleteJob });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/soft-delete/status') {
+        sendJson(res, 200, { activeDeleteJob });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/soft-delete/cancel') {
+        if (activeDeleteController && activeDeleteJob?.running) {
+          activeDeleteJob.cancelling = true;
+          activeDeleteController.abort();
+          sendJson(res, 200, { cancelled: true });
+          return;
+        }
+        sendJson(res, 200, { cancelled: false });
         return;
       }
 
@@ -938,6 +1180,10 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
         const body = await readJsonBody(req);
         if (isScanActiveForScope('source')) {
           sendError(res, 409, 'Cannot soft-delete files while a PC folder scan is running — wait or cancel the scan first');
+          return;
+        }
+        if (activeDeleteJob?.running) {
+          sendError(res, 409, 'A bulk soft-delete job is already running — wait or cancel it first');
           return;
         }
         const paths = Array.isArray(body.paths) ? body.paths : [];
@@ -996,12 +1242,16 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
           sendError(res, 409, 'Cannot restore files while a PC folder scan is running — wait or cancel the scan first');
           return;
         }
+        if (activeDeleteJob?.running) {
+          sendError(res, 409, 'Cannot restore files while a bulk soft-delete job is running — wait or cancel it first');
+          return;
+        }
         const id = decodeUriSegment(restoreMatch[1]);
         activeSourceMutations += 1;
         let restored;
         try {
           restored = await restoreSoftDeleteEntry({ db, id, auditLogger });
-          await reindexRestoredFile(restored.restoredPath, config).catch(() => {});
+          await reindexRestoredFile(restored.restoredPath, config, restored.sha256).catch(() => {});
         } finally {
           activeSourceMutations -= 1;
         }
@@ -1017,6 +1267,10 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
           sendError(res, 409, 'Cannot restore files while a PC folder scan is running — wait or cancel the scan first');
           return;
         }
+        if (activeDeleteJob?.running) {
+          sendError(res, 409, 'Cannot restore files while a bulk soft-delete job is running — wait or cancel it first');
+          return;
+        }
         const batchId = typeof body.batchId === 'string' ? body.batchId : '';
         const active = db
           .listSoftDeletes({ includeHistory: false })
@@ -1028,7 +1282,7 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
           for (const item of active) {
             try {
               const result = await restoreSoftDeleteEntry({ db, id: item.id, auditLogger });
-              await reindexRestoredFile(result.restoredPath, config).catch(() => {});
+              await reindexRestoredFile(result.restoredPath, config, result.sha256).catch(() => {});
               restored.push(result);
             } catch (error) {
               errors.push({ id: item.id, message: error?.message ?? String(error) });
@@ -1494,11 +1748,17 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
       if (activeCopyController) {
         activeCopyController.abort();
       }
+      if (activeDeleteController) {
+        activeDeleteController.abort();
+      }
       if (activeScanPromise) {
         await activeScanPromise.catch(() => {});
       }
       if (activeCopyPromise) {
         await activeCopyPromise.catch(() => {});
+      }
+      if (activeDeletePromise) {
+        await activeDeletePromise.catch(() => {});
       }
       await auditLogger.flush();
       await new Promise((resolve) => {

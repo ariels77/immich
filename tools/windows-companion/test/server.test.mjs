@@ -1677,3 +1677,371 @@ test('GET /api/duplicates/exact enforces default limit=50, clamping, non-numeric
     await rm(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('Stage 1 API covers /api/duplicates/folders, /api/duplicates/bulk-plan, /api/duplicates/bulk-soft-delete, cancel, and 409 locks', async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-stage1-api-'));
+  const prefDir = path.join(tempRoot, 'Preferred');
+  const fullMirror = path.join(tempRoot, 'Downloads', 'FullMirror');
+  const partialDump = path.join(tempRoot, 'Downloads', 'PartialDump');
+  const dataDir = path.join(tempRoot, 'data');
+  await mkdir(prefDir, { recursive: true });
+  await mkdir(fullMirror, { recursive: true });
+  await mkdir(partialDump, { recursive: true });
+
+  const buf1 = Buffer.from('photo-payload-one-111111');
+  const buf2 = Buffer.from('photo-payload-two-222222');
+  const bufUnique = Buffer.from('unique-photo-only-in-partial');
+
+  await writeFile(path.join(prefDir, 'a.jpg'), buf1);
+  await writeFile(path.join(prefDir, 'a (1).jpg'), buf1);
+  await writeFile(path.join(prefDir, 'b.jpg'), buf2);
+  await writeFile(path.join(fullMirror, 'a.jpg'), buf1);
+  await writeFile(path.join(fullMirror, 'b.jpg'), buf2);
+  await writeFile(path.join(partialDump, 'b.jpg'), buf2);
+  await writeFile(path.join(partialDump, 'unique.jpg'), bufUnique);
+
+  const app = createCompanionApp({ dataDir });
+  const { port } = await app.start(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [prefDir, path.join(tempRoot, 'Downloads')],
+        preferredFolders: [prefDir],
+      }),
+    });
+
+    await fetch(`${base}/api/scan?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'source' }),
+    });
+
+    const copyNamesRes = await (
+      await fetch(`${base}/api/duplicates/exact?onlySameFolderCopyNames=true`)
+    ).json();
+    assert.equal(copyNamesRes.summary.filteredGroups, 1);
+    assert.equal(copyNamesRes.groups[0].files[0].fileName, 'a.jpg');
+
+    const foldersRes = await (
+      await fetch(`${base}/api/duplicates/folders?onlyRedundant=true&sortBy=bytes`)
+    ).json();
+    assert.ok(foldersRes.summary.totalRedundantFolders >= 1);
+    assert.ok(foldersRes.folders.some((f) => f.folderPath === fullMirror && f.isFullyRedundant === true));
+    assert.ok(foldersRes.pairs.length >= 1);
+    assert.equal(foldersRes.pairs[0].folderA, prefDir);
+    assert.equal(foldersRes.pairs[0].folderAIsPreferred, true);
+
+    const invalidPlanRes = await fetch(`${base}/api/duplicates/bulk-plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'invalid' }),
+    });
+    assert.equal(invalidPlanRes.status, 400);
+
+    const folderPlanRes = await fetch(`${base}/api/duplicates/bulk-plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'folder', folderPath: partialDump, includeSubtrees: false }),
+    });
+    assert.equal(folderPlanRes.status, 200);
+    const folderPlan = await folderPlanRes.json();
+    assert.equal(folderPlan.fileCount, 1);
+    assert.equal('paths' in folderPlan, false);
+    assert.equal(folderPlan.samplePaths[0], path.join(partialDump, 'b.jpg'));
+
+    const execMirrorRes = await fetch(`${base}/api/duplicates/bulk-soft-delete?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'folder', folderPath: fullMirror, includeSubtrees: false }),
+    });
+    assert.equal(execMirrorRes.status, 200);
+    const execMirror = await execMirrorRes.json();
+    assert.equal(execMirror.started, true);
+    assert.equal(execMirror.deletedCount, 2);
+    assert.ok(execMirror.batchId);
+
+    const statusRes = await (await fetch(`${base}/api/soft-delete/status`)).json();
+    assert.equal(statusRes.activeDeleteJob.running, false);
+    assert.equal(statusRes.activeDeleteJob.result.deletedCount, 2);
+
+    const noopCancel = await (await fetch(`${base}/api/soft-delete/cancel`, { method: 'POST' })).json();
+    assert.equal(noopCancel.cancelled, false);
+
+    const emptyExec = await (
+      await fetch(`${base}/api/duplicates/bulk-soft-delete?wait=true`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'folder', folderPath: fullMirror, includeSubtrees: false }),
+      })
+    ).json();
+    assert.equal(emptyExec.started, false);
+    assert.equal(emptyExec.fileCount, 0);
+
+    const execCopyNames = await (
+      await fetch(`${base}/api/duplicates/bulk-soft-delete?wait=true`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'all-matching', onlySameFolderCopyNames: true }),
+      })
+    ).json();
+    assert.equal(execCopyNames.started, true);
+    assert.equal(execCopyNames.deletedCount, 1);
+
+    const execPair = await (
+      await fetch(`${base}/api/duplicates/bulk-soft-delete?wait=true`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'folder-pair', keepFolder: prefDir, deleteFolder: partialDump }),
+      })
+    ).json();
+    assert.equal(execPair.started, true);
+    assert.equal(execPair.deletedCount, 1);
+
+    const afterCleanExact = await (await fetch(`${base}/api/duplicates/exact`)).json();
+    assert.equal(afterCleanExact.summary.totalGroups, 0);
+
+    const restoreBatchRes = await fetch(`${base}/api/quarantine/restore-batch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ batchId: execMirror.batchId }),
+    });
+    assert.equal(restoreBatchRes.status, 200);
+    assert.equal((await restoreBatchRes.json()).restored.length, 2);
+  } finally {
+    await app.close();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('Stage 1 API enforces async 202 lifecycle, active cancel, all 409 locks, stale planToken 409, param clamping, non-object 400s, recycle-bin platform guard, Immich rescan, and clean close()', async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-stage1-locks-'));
+  const prefDir = path.join(tempRoot, 'Preferred');
+  const dupDir = path.join(tempRoot, 'DupBatch');
+  const dupDir2 = path.join(tempRoot, 'DupBatch2');
+  const dataDir = path.join(tempRoot, 'data');
+  await mkdir(prefDir, { recursive: true });
+  await mkdir(dupDir, { recursive: true });
+  await mkdir(dupDir2, { recursive: true });
+
+  const fileCount = 260;
+  for (let i = 0; i < fileCount; i += 1) {
+    const content = Buffer.from(`stage1-lock-payload-${String(i).padStart(4, '0')}`);
+    await writeFile(path.join(prefDir, `img_${i}.jpg`), content);
+    await writeFile(path.join(dupDir, `img_${i}.jpg`), content);
+    await writeFile(path.join(dupDir2, `img_${i}.jpg`), content);
+  }
+
+  let immichScanCalls = 0;
+  const mockFetch = async (url, options) => {
+    const u = String(url);
+    if (u.endsWith('/api/libraries')) {
+      return new Response(JSON.stringify([{ id: 'lib-1', name: 'Main', assetCount: 100, importPaths: ['/mnt'] }]), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (u.endsWith('/api/libraries/lib-1/scan') && options?.method === 'POST') {
+      immichScanCalls += 1;
+      return new Response(null, { status: 204 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const app = createCompanionApp({ dataDir, fetchImpl: mockFetch });
+  const { port } = await app.start(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceFolders: [prefDir, dupDir, dupDir2],
+        preferredFolders: [prefDir],
+        immichUrl: 'http://immich.local',
+        immichApiKey: 'test-key',
+        autoScanImmichAfterDelete: true,
+      }),
+    });
+
+    await fetch(`${base}/api/scan?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'source' }),
+    });
+
+    for (const endpoint of ['/api/duplicates/bulk-plan', '/api/duplicates/bulk-soft-delete']) {
+      for (const badBody of ['[]', '"hello"', 'null', '123']) {
+        const res = await fetch(`${base}${endpoint}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: badBody,
+        });
+        assert.equal(res.status, 400);
+      }
+    }
+
+    const clampedFolders = await (
+      await fetch(`${base}/api/duplicates/folders?limit=0&offset=-10&pairLimit=0&pairOffset=-5&sortBy=bogus`)
+    ).json();
+    assert.equal(clampedFolders.summary.limit, 1);
+    assert.equal(clampedFolders.summary.offset, 0);
+    assert.equal(clampedFolders.summary.pairLimit, 1);
+    assert.equal(clampedFolders.summary.pairOffset, 0);
+    assert.equal(clampedFolders.folders.length, 1);
+    assert.equal(clampedFolders.pairs.length, 1);
+
+    const sizeSorted = await (
+      await fetch(`${base}/api/duplicates/folders?sortBy=size&pairSearch=DupBatch2&pairLimit=10&pairOffset=0`)
+    ).json();
+    assert.ok(sizeSorted.folders.length >= 2);
+    assert.equal(sizeSorted.summary.filteredPairs, 2);
+    assert.equal(sizeSorted.summary.totalPairs, 3);
+
+    if (process.platform !== 'win32') {
+      const rbRes = await fetch(`${base}/api/duplicates/bulk-soft-delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'folder', folderPath: dupDir, deleteMode: 'recycle-bin' }),
+      });
+      assert.equal(rbRes.status, 400);
+    }
+
+    const planRes = await fetch(`${base}/api/duplicates/bulk-plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'folder', folderPath: dupDir, includeSubtrees: false }),
+    });
+    assert.equal(planRes.status, 200);
+    const plan = await planRes.json();
+    assert.equal(plan.fileCount, fileCount);
+    assert.equal('paths' in plan, false);
+    assert.equal('expectedSha256ByPath' in plan, false);
+    assert.equal(typeof plan.planToken, 'string');
+
+    const staleTokenRes = await fetch(`${base}/api/duplicates/bulk-soft-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'folder',
+        folderPath: dupDir,
+        includeSubtrees: false,
+        expectedPlanToken: 'stale-token-mismatch',
+      }),
+    });
+    assert.equal(staleTokenRes.status, 409);
+
+    const seedDelRes = await fetch(`${base}/api/soft-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: [path.join(dupDir2, 'img_0.jpg')], reason: 'seed-quarantine' }),
+    });
+    assert.equal(seedDelRes.status, 200);
+    const seedDel = await seedDelRes.json();
+    const seedEntryId = seedDel.deleted[0].id;
+    const seedBatchId = seedDel.batchId;
+
+    const startRes = await fetch(`${base}/api/duplicates/bulk-soft-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'folder',
+        folderPath: dupDir,
+        includeSubtrees: false,
+        expectedPlanToken: plan.planToken,
+      }),
+    });
+    assert.equal(startRes.status, 202);
+    const startData = await startRes.json();
+    assert.equal(startData.started, true);
+    assert.equal(startData.activeDeleteJob.running, true);
+
+    const [overlapBulk, overlapSingle, overlapRestore, overlapRestoreBatch, overlapScan] = await Promise.all([
+      fetch(`${base}/api/duplicates/bulk-soft-delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'folder', folderPath: dupDir2, includeSubtrees: false }),
+      }),
+      fetch(`${base}/api/soft-delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths: [path.join(dupDir2, 'img_1.jpg')] }),
+      }),
+      fetch(`${base}/api/quarantine/${encodeURIComponent(seedEntryId)}/restore`, { method: 'POST' }),
+      fetch(`${base}/api/quarantine/restore-batch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ batchId: seedBatchId }),
+      }),
+      fetch(`${base}/api/scan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'source' }),
+      }),
+    ]);
+    assert.equal(overlapBulk.status, 409);
+    assert.equal(overlapSingle.status, 409);
+    assert.equal(overlapRestore.status, 409);
+    assert.equal(overlapRestoreBatch.status, 409);
+    assert.equal(overlapScan.status, 409);
+
+    const cancelRes = await fetch(`${base}/api/soft-delete/cancel`, { method: 'POST' });
+    assert.equal(cancelRes.status, 200);
+    const cancelData = await cancelRes.json();
+    assert.equal(cancelData.cancelled, true);
+
+    let finalJob = null;
+    for (let i = 0; i < 80; i += 1) {
+      const st = await (await fetch(`${base}/api/soft-delete/status`)).json();
+      if (!st.activeDeleteJob?.running) {
+        finalJob = st.activeDeleteJob;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(finalJob);
+    assert.equal(finalJob.running, false);
+    assert.equal(finalJob.result.cancelled, true);
+    assert.ok(finalJob.result.deletedCount < fileCount);
+    if (finalJob.result.deletedCount > 0) {
+      assert.equal(finalJob.result.immichScanTriggered, true);
+      assert.ok(immichScanCalls >= 1);
+    }
+
+    const scanAsync = await fetch(`${base}/api/scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'source' }),
+    });
+    assert.equal(scanAsync.status, 202);
+    const bulkDuringScan = await fetch(`${base}/api/duplicates/bulk-soft-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'folder', folderPath: dupDir2, includeSubtrees: false }),
+    });
+    assert.equal(bulkDuringScan.status, 409);
+    for (let i = 0; i < 80; i += 1) {
+      const st = await (await fetch(`${base}/api/scan/status`)).json();
+      if (!st.activeScan?.running) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+
+    const startForClose = await fetch(`${base}/api/duplicates/bulk-soft-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'folder', folderPath: dupDir2, includeSubtrees: false }),
+    });
+    assert.equal(startForClose.status, 202);
+    await app.close();
+  } finally {
+    await app.close().catch(() => {});
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
