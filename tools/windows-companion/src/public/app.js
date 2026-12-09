@@ -70,6 +70,9 @@ const state = {
   foldersData: [],
   foldersSummary: null,
   foldersPairs: [],
+  folderSetChoices: new Map(),
+  folderSetQueued: new Set(),
+  pairChoices: new Map(),
   foldersOffset: 0,
   foldersLimit: 50,
   foldersLoading: false,
@@ -962,7 +965,7 @@ function switchBackupView(viewName, { load = false } = {}) {
   }
 }
 
-function switchTab(tabName) {
+function switchTab(tabName, { preserveQueue = false } = {}) {
   const tabChanged = state.activeTab !== tabName;
   state.activeTab = tabName;
   if (tabChanged) {
@@ -987,7 +990,7 @@ function switchTab(tabName) {
     if (state.exactView === 'groups') {
       loadExactDuplicates(false);
       loadDuplicateFolders(false, { silent: true });
-    } else {
+    } else if (!(preserveQueue && state.folderSetQueued.size > 0 && state.foldersData.length > 0)) {
       loadDuplicateFolders(false);
     }
   } else if (tabName === 'visual-duplicates') {
@@ -1512,9 +1515,18 @@ function syncBulkDeleteButtonsDisabled() {
     const filteredGroups = Number(state.exactSummary?.filteredGroups || 0);
     bulkMatchBtn.disabled = busy || state.exactLoading || state.isScanning || filteredGroups === 0;
   }
-  document.querySelectorAll('.btn-clean-folder, .btn-clean-pair').forEach((btn) => {
+  document.querySelectorAll('.btn-clean-folder, .btn-clean-pair, .btn-folder-choice, .btn-pair-choice').forEach((btn) => {
     btn.disabled = busy || state.isScanning;
   });
+  document.querySelectorAll('.btn-clean-folder-set').forEach((btn) => {
+    btn.disabled = busy || state.isScanning || btn.dataset.hasDeletions !== 'true';
+  });
+  document.querySelectorAll('.folder-set-queue-cb').forEach((cb) => {
+    cb.disabled = busy || state.isScanning || cb.dataset.hasDeletions !== 'true';
+  });
+  if (typeof updateFolderBatchActionBar === 'function') {
+    updateFolderBatchActionBar();
+  }
   const copyBtn = document.getElementById('btn-copy-missing');
   if (copyBtn) {
     const hasBackup = state.backupReport?.backupAvailability?.some((item) => item.available);
@@ -2271,6 +2283,127 @@ async function loadExactDuplicates(append = false) {
   }
 }
 
+function getFolderShortName(folderPath) {
+  const parts = String(folderPath || '')
+    .split(/[\\/]+/)
+    .filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : String(folderPath || '');
+}
+
+function getFolderSetChoice(set) {
+  let choice = state.folderSetChoices.get(set.setId);
+  if (!choice) {
+    choice = {
+      keepFolders: new Set(Array.isArray(set.defaultKeepFolders) ? set.defaultKeepFolders : []),
+      deleteFolders: new Set(Array.isArray(set.defaultDeleteFolders) ? set.defaultDeleteFolders : []),
+    };
+    state.folderSetChoices.set(set.setId, choice);
+  }
+  return choice;
+}
+
+function estimateFolderSetDeletion(set, choice) {
+  let deleteFiles = 0;
+  let deleteBytes = 0;
+  let uniqueKeptCount = 0;
+  let targetsPreferred = false;
+  for (const folder of set.folders) {
+    if (choice.deleteFolders.has(folder.folderPath)) {
+      deleteFiles += Number(set.kind === 'competing' ? folder.sharedInSetFiles : folder.duplicateFiles || 0);
+      deleteBytes += Number(set.kind === 'competing' ? folder.sharedInSetBytes : folder.duplicateBytes || 0);
+      uniqueKeptCount += Number(folder.uniqueFiles || 0);
+      if (folder.isPreferred || folder.containsPreferred) {
+        targetsPreferred = true;
+      }
+    }
+  }
+  return {
+    deleteFiles,
+    deleteBytes,
+    deleteFolderCount: choice.deleteFolders.size,
+    keepFolderCount: choice.keepFolders.size,
+    uniqueKeptCount,
+    targetsPreferred,
+  };
+}
+
+function buildFolderSetSelectionPayload(set, choice) {
+  const deleteFolders = [...choice.deleteFolders];
+  if (deleteFolders.length === 0) {
+    return null;
+  }
+  const keepFolders = set.kind === 'competing' ? [...choice.keepFolders] : [];
+  if (set.kind === 'competing' && keepFolders.length === 0) {
+    return null;
+  }
+  return {
+    keepFolders,
+    deleteFolders,
+    includeSubtrees: Boolean(set.includeSubtrees),
+  };
+}
+
+function updateFolderBatchActionBar() {
+  const bar = document.getElementById('folders-batch-bar');
+  const summaryEl = document.getElementById('folders-batch-summary');
+  const queueRecBtn = document.getElementById('btn-folders-queue-recommended');
+  const clearBtn = document.getElementById('btn-folders-clear-queue');
+  const applyBtn = document.getElementById('btn-folders-apply-batch');
+  if (!bar) {
+    return;
+  }
+  if (state.foldersData.length === 0) {
+    bar.classList.add('hidden');
+    return;
+  }
+  bar.classList.remove('hidden');
+
+  const busy = state.bulkDeleteRunning || state.bulkDeletePlanning || state.exactDeleting || state.isScanning;
+  let recommendedCount = 0;
+  let queuedSetCount = 0;
+  let queuedFiles = 0;
+  let queuedBytes = 0;
+  let queuedDeleteFolders = 0;
+
+  for (const set of state.foldersData) {
+    const choice = getFolderSetChoice(set);
+    const est = estimateFolderSetDeletion(set, choice);
+    if (est.deleteFolderCount > 0 && !est.targetsPreferred) {
+      recommendedCount += 1;
+    }
+    if (state.folderSetQueued.has(set.setId) && est.deleteFolderCount > 0) {
+      queuedSetCount += 1;
+      queuedFiles += est.deleteFiles;
+      queuedBytes += est.deleteBytes;
+      queuedDeleteFolders += est.deleteFolderCount;
+    }
+  }
+
+  if (summaryEl) {
+    if (queuedSetCount > 0) {
+      summaryEl.textContent = `${queuedSetCount.toLocaleString()} folder set(s) queued (${queuedDeleteFolders.toLocaleString()} target folder(s), ~${queuedFiles.toLocaleString()} duplicate file(s), ${formatBytes(queuedBytes)} reclaimable) — dry-run preview shown before moving anything.`;
+    } else {
+      summaryEl.textContent =
+        'Choose Keep (green) or Delete (red) on each folder, then apply one card or queue multiple cards into a single batch.';
+    }
+  }
+
+  if (queueRecBtn) {
+    queueRecBtn.disabled = busy || state.foldersLoading || recommendedCount === 0;
+    queueRecBtn.textContent = `Queue Recommended (${recommendedCount.toLocaleString()})`;
+  }
+  if (clearBtn) {
+    clearBtn.disabled = busy || state.foldersLoading || queuedSetCount === 0;
+  }
+  if (applyBtn) {
+    applyBtn.disabled = busy || state.foldersLoading || queuedSetCount === 0;
+    applyBtn.textContent =
+      queuedSetCount > 0
+        ? `Apply Queued Batch (${queuedSetCount.toLocaleString()} Set${queuedSetCount === 1 ? '' : 's'} · ~${queuedFiles.toLocaleString()} Files · ${formatBytes(queuedBytes)})`
+        : 'Apply Queued Batch (0)';
+  }
+}
+
 function updateFoldersPaginationControls() {
   const pagination = document.getElementById('folders-pagination');
   const loadMoreBtn = document.getElementById('btn-folders-load-more');
@@ -2278,8 +2411,9 @@ function updateFoldersPaginationControls() {
     return;
   }
   const summary = state.foldersSummary;
-  const remaining = summary ? Math.max(0, Number(summary.filteredFolders || 0) - state.foldersOffset) : 0;
-  const hasMore = Boolean(summary?.hasMore && remaining > 0);
+  const totalFiltered = Number(summary?.filteredFolderSets ?? summary?.filteredFolders ?? 0);
+  const remaining = summary ? Math.max(0, totalFiltered - state.foldersOffset) : 0;
+  const hasMore = Boolean((summary?.hasMoreSets ?? summary?.hasMore) && remaining > 0);
   pagination.classList.toggle('hidden', !hasMore);
   if (loadMoreBtn) {
     loadMoreBtn.disabled = state.foldersLoading || state.bulkDeleteRunning;
@@ -2290,75 +2424,183 @@ function updateFoldersPaginationControls() {
   }
 }
 
-function renderDuplicateFolderCardHtml(folder) {
+function renderFolderSampleStripHtml(sampleFiles) {
+  if (!state.exactShowPreviews || !Array.isArray(sampleFiles) || sampleFiles.length === 0) {
+    return '';
+  }
+  return `<div class="folder-sample-strip">${sampleFiles
+    .map((sample) => {
+      const pUrl = previewUrl(sample.path);
+      if (sample.previewable && sample.mediaType === 'video') {
+        return `<button type="button" class="folder-sample-thumb" data-preview-url="${escapeHtml(pUrl)}" data-preview-title="${escapeHtml(sample.path)}" data-preview-video="true" aria-label="Preview video ${escapeHtml(sample.fileName)}">▶ VID</button>`;
+      }
+      if (sample.previewable) {
+        return `<button type="button" class="folder-sample-thumb" data-preview-url="${escapeHtml(pUrl)}" data-preview-title="${escapeHtml(sample.path)}" data-preview-video="false" aria-label="Preview ${escapeHtml(sample.fileName)}"><img src="${escapeHtml(pUrl)}" loading="lazy" decoding="async" alt="${escapeHtml(sample.fileName)}" /></button>`;
+      }
+      const extMatch = /\.([^.]+)$/.exec(sample.fileName || '');
+      const extLabel = extMatch ? extMatch[1].toUpperCase().slice(0, 6) : 'FILE';
+      return `<span class="folder-sample-thumb" title="${escapeHtml(sample.fileName)}">${escapeHtml(extLabel)}</span>`;
+    })
+    .join('')}</div>`;
+}
+
+function renderDuplicateFolderCardHtml(set) {
   const busy = state.bulkDeleteRunning || state.bulkDeletePlanning || state.exactDeleting || state.isScanning;
-  const hasPreferred = Boolean(folder.isPreferred || folder.containsPreferred);
-  const statusPill = folder.isFullyRedundant
-    ? '<span class="pill pill-green">100% Redundant</span>'
-    : `<span class="pill pill-blue">${folder.duplicatePercent}% Duplicated · ${folder.uniqueFiles.toLocaleString()} unique kept</span>`;
-  const prefPill = folder.isPreferred
-    ? `<span class="pill pill-yellow">Preferred Folder #${Number(folder.preferredRank)}</span>`
-    : folder.containsPreferred
-      ? '<span class="pill pill-yellow">Contains Preferred Folder</span>'
-      : '';
+  const choice = getFolderSetChoice(set);
+  const est = estimateFolderSetDeletion(set, choice);
+  const hasDeletions = est.deleteFolderCount > 0 && (set.kind !== 'competing' || est.keepFolderCount > 0);
+  const isQueued = hasDeletions && state.folderSetQueued.has(set.setId);
+  const isCompeting = set.kind === 'competing';
+
+  const headerTitle = isCompeting
+    ? `${set.folders.length.toLocaleString()} Competing Folders · ${Number(set.sharedUniqueHashes || 0).toLocaleString()} Shared File(s)`
+    : 'Redundant Folder (Copies Spread Across Other Folders)';
+
+  const statusPill = set.hasFullyRedundant
+    ? '<span class="pill pill-blue">100% Redundant Copy</span>'
+    : `<span class="pill pill-blue">${Number(set.maxDuplicatePercent || 0)}% Duplicated</span>`;
+
   const treePill =
-    folder.includeSubtrees && folder.subfolderCount > 1
-      ? `<span class="pill pill-blue">${folder.subfolderCount.toLocaleString()} folders in tree</span>`
+    set.includeSubtrees && set.folders.some((f) => f.subfolderCount > 1)
+      ? '<span class="pill pill-blue">Tree Rollup</span>'
       : '';
-  const counterpartsText =
-    folder.topCounterpartFolders.length > 0
-      ? folder.topCounterpartFolders
-          .map(
-            (item) =>
-              `${escapeHtml(item.folderPath)} (${item.sharedCount.toLocaleString()}${item.isPreferred ? ', Preferred' : ''})`,
-          )
-          .join(' · ')
+
+  let actionLabel = 'No Folders Marked to Delete';
+  if (hasDeletions) {
+    const dupWord = est.deleteFiles === 1 ? 'Duplicate' : 'Duplicates';
+    if (isCompeting) {
+      const upTo = set.folders.length > 2 ? 'up to ' : '';
+      actionLabel = `Keep ${est.keepFolderCount} · Soft-Delete ${upTo}${est.deleteFiles.toLocaleString()} ${dupWord} in ${est.deleteFolderCount} Folder${est.deleteFolderCount === 1 ? '' : 's'} (${formatBytes(est.deleteBytes)})`;
+    } else if (est.uniqueKeptCount > 0) {
+      actionLabel = `Soft-Delete ${est.deleteFiles.toLocaleString()} ${dupWord} · Keep ${est.uniqueKeptCount.toLocaleString()} Unique`;
+    } else {
+      actionLabel = `Soft-Delete All ${est.deleteFiles.toLocaleString()} ${dupWord} (${formatBytes(est.deleteBytes)})`;
+    }
+  } else if (set.kind === 'redundant-folder') {
+    actionLabel = 'Marked to Keep';
+  }
+
+  const rowsHtml = set.folders
+    .map((folder) => {
+      const isDelete = choice.deleteFolders.has(folder.folderPath);
+      const rowStateClass = isDelete ? 'is-delete' : 'is-keep';
+      const roleBadge = isDelete
+        ? '<span class="pill pill-red">WILL DELETE</span>'
+        : '<span class="pill pill-green">KEEP</span>';
+      const prefPill = folder.isPreferred
+        ? `<span class="pill pill-yellow">Preferred #${Number(folder.preferredRank)}</span>`
+        : folder.containsPreferred
+          ? '<span class="pill pill-yellow">Contains Preferred</span>'
+          : '';
+      const redundantPill = folder.isFullyRedundant
+        ? '<span class="pill pill-blue">100% Redundant</span>'
+        : `<span class="pill pill-blue">${folder.duplicatePercent}% Duplicated · ${folder.uniqueFiles.toLocaleString()} unique kept</span>`;
+      const subfolderPill =
+        folder.includeSubtrees && folder.subfolderCount > 1
+          ? `<span class="pill pill-blue">${folder.subfolderCount.toLocaleString()} folders in tree</span>`
+          : '';
+
+      const targetFileCount = isCompeting ? Number(folder.sharedInSetFiles || 0) : Number(folder.duplicateFiles || 0);
+      const targetByteCount = isCompeting ? Number(folder.sharedInSetBytes || 0) : Number(folder.duplicateBytes || 0);
+      const rowDetail = isDelete
+        ? folder.uniqueFiles > 0
+          ? `${targetFileCount.toLocaleString()} duplicate file(s) will be soft-deleted (${formatBytes(targetByteCount)}) · ${folder.uniqueFiles.toLocaleString()} unique file(s) stay untouched`
+          : `All ${targetFileCount.toLocaleString()} duplicate file(s) will be soft-deleted (${formatBytes(targetByteCount)}) · 0 unique files`
+        : `${folder.totalFiles.toLocaleString()} total file(s) (${folder.duplicateFiles.toLocaleString()} shared · ${folder.uniqueFiles.toLocaleString()} unique) · Remains untouched`;
+
+      const shortName = getFolderShortName(folder.folderPath);
+
+      return `
+        <div class="folder-choice-row ${rowStateClass}" data-folder-path="${escapeHtml(folder.folderPath)}">
+          <div class="folder-choice-info">
+            <div class="dup-pills">
+              ${roleBadge}
+              ${prefPill}
+              ${redundantPill}
+              ${subfolderPill}
+            </div>
+            <div class="folder-dup-path mono">${escapeHtml(folder.folderPath)}</div>
+            <div class="muted">${rowDetail}</div>
+          </div>
+          <div class="folder-choice-toggle" role="group" aria-label="Choose keep or delete for ${escapeHtml(shortName)}">
+            <button type="button" class="btn-folder-choice" data-set-id="${escapeHtml(set.setId)}" data-folder-path="${escapeHtml(folder.folderPath)}" data-choice="keep" aria-pressed="${!isDelete ? 'true' : 'false'}" ${busy ? 'disabled' : ''}>Keep</button>
+            <button type="button" class="btn-folder-choice" title="Only duplicate files move to quarantine. Unique files and the folder itself stay." data-set-id="${escapeHtml(set.setId)}" data-folder-path="${escapeHtml(folder.folderPath)}" data-choice="delete" aria-pressed="${isDelete ? 'true' : 'false'}" ${busy ? 'disabled' : ''}>Delete</button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  const keptRefsHtml =
+    !isCompeting && Array.isArray(set.counterpartFolders) && set.counterpartFolders.length > 0
+      ? `<div class="folder-kept-refs">
+          <div class="folder-kept-refs-title">Copies safely kept in ${Number(set.counterpartFolderCount || set.counterpartFolders.length).toLocaleString()} other folder(s):</div>
+          <div class="mono">${set.counterpartFolders
+            .map(
+              (item) =>
+                `${escapeHtml(item.folderPath)} (${item.sharedCount.toLocaleString()}${item.isPreferred ? ', Preferred' : ''})`,
+            )
+            .join(' · ')}</div>
+        </div>`
       : '';
-  const sampleStrip =
-    state.exactShowPreviews && folder.sampleFiles.length > 0
-      ? `<div class="folder-sample-strip">${folder.sampleFiles
-          .map((sample) => {
-            const pUrl = previewUrl(sample.path);
-            if (sample.previewable && sample.mediaType === 'video') {
-              return `<button type="button" class="folder-sample-thumb" data-preview-url="${escapeHtml(pUrl)}" data-preview-title="${escapeHtml(sample.path)}" data-preview-video="true" aria-label="Preview video ${escapeHtml(sample.fileName)}">▶ VID</button>`;
-            }
-            if (sample.previewable) {
-              return `<button type="button" class="folder-sample-thumb" data-preview-url="${escapeHtml(pUrl)}" data-preview-title="${escapeHtml(sample.path)}" data-preview-video="false" aria-label="Preview ${escapeHtml(sample.fileName)}"><img src="${escapeHtml(pUrl)}" loading="lazy" decoding="async" alt="${escapeHtml(sample.fileName)}" /></button>`;
-            }
-            const extMatch = /\.([^.]+)$/.exec(sample.fileName || '');
-            const extLabel = extMatch ? extMatch[1].toUpperCase().slice(0, 6) : 'FILE';
-            return `<span class="folder-sample-thumb" title="${escapeHtml(sample.fileName)}">${escapeHtml(extLabel)}</span>`;
-          })
-          .join('')}</div>`
-      : '';
-  const dupWord = folder.duplicateFiles === 1 ? 'Duplicate' : 'Duplicates';
-  const actionLabel = folder.isFullyRedundant
-    ? `Soft-Delete All ${folder.duplicateFiles.toLocaleString()} ${dupWord} (${formatBytes(folder.duplicateBytes)})`
-    : `Soft-Delete ${folder.duplicateFiles.toLocaleString()} ${dupWord} · Keep ${folder.uniqueFiles.toLocaleString()} Unique`;
-  const cardStateClass = hasPreferred ? 'has-preferred' : folder.isFullyRedundant ? 'redundant' : '';
+
+  const sampleStrip = renderFolderSampleStripHtml(set.sampleFiles);
+  const cardStateClass = [
+    est.targetsPreferred ? 'has-preferred' : '',
+    isQueued ? 'is-queued' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
 
   return `
-    <div class="folder-dup-card ${cardStateClass}" data-folder-path="${escapeHtml(folder.folderPath)}">
+    <div class="folder-dup-card ${cardStateClass}" data-set-id="${escapeHtml(set.setId)}">
       <div class="folder-dup-head">
-        <div class="folder-dup-title">
-          <div class="folder-dup-path mono">${escapeHtml(folder.folderPath)}</div>
+        <div class="folder-set-header-left">
+          <div class="folder-set-header-top">
+            <label class="checkbox-label folder-set-queue-label">
+              <input type="checkbox" class="folder-set-queue-cb" data-set-id="${escapeHtml(set.setId)}" data-has-deletions="${hasDeletions ? 'true' : 'false'}" ${isQueued ? 'checked' : ''} ${busy || !hasDeletions ? 'disabled' : ''} />
+              <span>Include in batch</span>
+            </label>
+            <strong>${headerTitle}</strong>
+          </div>
           <div class="dup-pills">
             ${statusPill}
-            ${prefPill}
             ${treePill}
           </div>
-          <div class="muted">
-            ${folder.duplicateFiles.toLocaleString()} of ${folder.totalFiles.toLocaleString()} files duplicated · ${formatBytes(folder.duplicateBytes)} reclaimable
-          </div>
-          ${counterpartsText ? `<div class="folder-dup-counterparts">Copies also exist in: ${counterpartsText}</div>` : ''}
         </div>
-        <button type="button" class="btn btn-danger btn-sm btn-clean-folder" data-folder-path="${escapeHtml(folder.folderPath)}" data-include-subtrees="${folder.includeSubtrees ? 'true' : 'false'}" ${busy ? 'disabled' : ''}>
+        <button type="button" class="btn btn-danger btn-sm btn-clean-folder-set" data-set-id="${escapeHtml(set.setId)}" data-has-deletions="${hasDeletions ? 'true' : 'false'}" ${busy || !hasDeletions ? 'disabled' : ''}>
           ${actionLabel}
         </button>
       </div>
+      <div class="folder-choice-list">
+        ${rowsHtml}
+      </div>
+      ${keptRefsHtml}
       ${sampleStrip}
     </div>
   `;
+}
+
+function rerenderFolderSetCardInPlace(setId, focusSelector = '') {
+  const set = state.foldersData.find((item) => item.setId === setId);
+  const existing = document.querySelector(`.folder-dup-card[data-set-id="${CSS.escape(setId)}"]`);
+  if (!set || !existing) {
+    return;
+  }
+  const wrapper = document.createElement('div');
+  wrapper.innerHTML = renderDuplicateFolderCardHtml(set).trim();
+  const replacement = wrapper.firstElementChild;
+  if (!replacement) {
+    return;
+  }
+  existing.replaceWith(replacement);
+  if (focusSelector) {
+    const focusEl = replacement.querySelector(focusSelector);
+    if (focusEl && typeof focusEl.focus === 'function') {
+      focusEl.focus();
+    }
+  }
+  updateFolderBatchActionBar();
 }
 
 function renderDuplicateFolders({ append = false, newFolders = [] } = {}) {
@@ -2368,17 +2610,17 @@ function renderDuplicateFolders({ append = false, newFolders = [] } = {}) {
   }
   if (state.foldersData.length === 0) {
     const onlyRedundant = Boolean(document.getElementById('folders-only-redundant')?.checked);
-    const total = Number(state.foldersSummary?.totalFoldersWithDuplicates || 0);
+    const total = Number(state.foldersSummary?.totalFolderSets ?? state.foldersSummary?.totalFoldersWithDuplicates ?? 0);
     if (total > 0 && onlyRedundant) {
       container.innerHTML = `<div class="card empty-state">
-        <div>No 100% redundant folders match your filters. Uncheck "100% redundant only" to see partially duplicated folders.</div>
+        <div>No 100% redundant folder sets match your filters. Uncheck "100% redundant only" to see partially duplicated folders.</div>
         <div class="empty-state-actions">
           <button type="button" class="btn btn-secondary btn-sm btn-clear-folder-filters">Clear Filters</button>
         </div>
       </div>`;
     } else if (total > 0) {
       container.innerHTML = `<div class="card empty-state">
-        <div>0 of ${total.toLocaleString()} duplicate folder(s) match your search filter.</div>
+        <div>0 of ${total.toLocaleString()} duplicate folder set(s) match your search filter.</div>
         <div class="empty-state-actions">
           <button type="button" class="btn btn-secondary btn-sm btn-clear-folder-filters">Clear Filters</button>
         </div>
@@ -2387,15 +2629,18 @@ function renderDuplicateFolders({ append = false, newFolders = [] } = {}) {
       container.innerHTML =
         '<div class="card empty-state">No folders with cross-folder duplicates found. Files duplicated only inside the same folder can be cleaned with "Same-folder copy names" under Individual Groups.</div>';
     }
+    updateFolderBatchActionBar();
     return;
   }
   if (append) {
     if (newFolders.length > 0) {
       container.insertAdjacentHTML('beforeend', newFolders.map(renderDuplicateFolderCardHtml).join(''));
     }
+    updateFolderBatchActionBar();
     return;
   }
   container.innerHTML = state.foldersData.map(renderDuplicateFolderCardHtml).join('');
+  updateFolderBatchActionBar();
 }
 
 function updatePairsPaginationControls() {
@@ -2425,40 +2670,79 @@ function getPairKey(pair) {
 
 function renderFolderPairCardHtml(pair) {
   const busy = state.bulkDeleteRunning || state.bulkDeletePlanning || state.exactDeleting || state.isScanning;
+  const pairKey = getPairKey(pair);
+  const keepSide = state.pairChoices.get(pairKey) === 'B' ? 'B' : 'A';
+  const keepFolder = keepSide === 'A' ? pair.folderA : pair.folderB;
+  const deleteFolder = keepSide === 'A' ? pair.folderB : pair.folderA;
+  const deleteFiles = keepSide === 'A' ? pair.filesInB : pair.filesInA;
+  const deleteBytes = keepSide === 'A' ? pair.bytesInB : pair.bytesInA;
+  const keepName = getFolderShortName(keepFolder);
+  const deleteName = getFolderShortName(deleteFolder);
+
   return `
-    <div class="folder-dup-card" data-pair-key="${escapeHtml(getPairKey(pair))}">
+    <div class="folder-dup-card" data-pair-key="${escapeHtml(pairKey)}">
       <div class="folder-dup-head">
         <strong>${pair.sharedUniqueHashes.toLocaleString()} shared identical file(s)</strong>
-        <span class="muted">${formatBytes(Math.max(pair.bytesInA, pair.bytesInB))} overlapping</span>
+        <span class="muted">${formatBytes(Math.max(pair.bytesInA, pair.bytesInB))} overlapping · choose which folder to keep</span>
       </div>
       <div class="folder-pair-grid">
-        <div class="folder-pair-side">
-          <div class="dup-pills">
-            <span class="pill pill-green">Folder A</span>
-            ${pair.folderAIsPreferred ? `<span class="pill pill-blue">Preferred #${Number(pair.folderAPreferredRank)}</span>` : ''}
+        <div class="folder-pair-side ${keepSide === 'A' ? 'is-keep' : 'is-delete'}">
+          <div class="folder-pair-side-top">
+            <div class="dup-pills">
+              <span class="pill ${keepSide === 'A' ? 'pill-green' : 'pill-red'}">${keepSide === 'A' ? 'KEEP' : 'WILL DELETE'}</span>
+              ${pair.folderAIsPreferred ? `<span class="pill pill-yellow">Preferred #${Number(pair.folderAPreferredRank)}</span>` : ''}
+            </div>
+            <div class="folder-choice-toggle" role="group" aria-label="Choose keep or delete for ${escapeHtml(getFolderShortName(pair.folderA))}">
+              <button type="button" class="btn-pair-choice" data-pair-key="${escapeHtml(pairKey)}" data-side="A" data-choice="keep" aria-pressed="${keepSide === 'A' ? 'true' : 'false'}" ${busy ? 'disabled' : ''}>Keep</button>
+              <button type="button" class="btn-pair-choice" data-pair-key="${escapeHtml(pairKey)}" data-side="A" data-choice="delete" aria-pressed="${keepSide === 'B' ? 'true' : 'false'}" ${busy ? 'disabled' : ''}>Delete</button>
+            </div>
           </div>
           <div class="folder-dup-path mono">${escapeHtml(pair.folderA)}</div>
           <div class="muted">${pair.filesInA.toLocaleString()} shared copy(ies) (${formatBytes(pair.bytesInA)}) · ${pair.folderATotalFiles.toLocaleString()} total files</div>
         </div>
-        <div class="folder-pair-side">
-          <div class="dup-pills">
-            <span class="pill pill-blue">Folder B</span>
-            ${pair.folderBIsPreferred ? `<span class="pill pill-blue">Preferred #${Number(pair.folderBPreferredRank)}</span>` : ''}
+        <div class="folder-pair-side ${keepSide === 'B' ? 'is-keep' : 'is-delete'}">
+          <div class="folder-pair-side-top">
+            <div class="dup-pills">
+              <span class="pill ${keepSide === 'B' ? 'pill-green' : 'pill-red'}">${keepSide === 'B' ? 'KEEP' : 'WILL DELETE'}</span>
+              ${pair.folderBIsPreferred ? `<span class="pill pill-yellow">Preferred #${Number(pair.folderBPreferredRank)}</span>` : ''}
+            </div>
+            <div class="folder-choice-toggle" role="group" aria-label="Choose keep or delete for ${escapeHtml(getFolderShortName(pair.folderB))}">
+              <button type="button" class="btn-pair-choice" data-pair-key="${escapeHtml(pairKey)}" data-side="B" data-choice="keep" aria-pressed="${keepSide === 'B' ? 'true' : 'false'}" ${busy ? 'disabled' : ''}>Keep</button>
+              <button type="button" class="btn-pair-choice" data-pair-key="${escapeHtml(pairKey)}" data-side="B" data-choice="delete" aria-pressed="${keepSide === 'A' ? 'true' : 'false'}" ${busy ? 'disabled' : ''}>Delete</button>
+            </div>
           </div>
           <div class="folder-dup-path mono">${escapeHtml(pair.folderB)}</div>
           <div class="muted">${pair.filesInB.toLocaleString()} shared copy(ies) (${formatBytes(pair.bytesInB)}) · ${pair.folderBTotalFiles.toLocaleString()} total files</div>
         </div>
       </div>
       <div class="folder-pair-actions">
-        <button type="button" class="btn btn-danger btn-sm btn-clean-pair" data-keep-folder="${escapeHtml(pair.folderA)}" data-delete-folder="${escapeHtml(pair.folderB)}" ${busy ? 'disabled' : ''}>
-          Keep A · Soft-Delete ${pair.filesInB.toLocaleString()} Shared in B (${formatBytes(pair.bytesInB)})
-        </button>
-        <button type="button" class="btn btn-secondary btn-sm btn-clean-pair" data-keep-folder="${escapeHtml(pair.folderB)}" data-delete-folder="${escapeHtml(pair.folderA)}" ${busy ? 'disabled' : ''}>
-          Keep B · Soft-Delete ${pair.filesInA.toLocaleString()} Shared in A (${formatBytes(pair.bytesInA)})
+        <button type="button" class="btn btn-danger btn-sm btn-clean-pair" data-keep-folder="${escapeHtml(keepFolder)}" data-delete-folder="${escapeHtml(deleteFolder)}" ${busy ? 'disabled' : ''}>
+          Keep "${escapeHtml(keepName)}" · Soft-Delete ${deleteFiles.toLocaleString()} Shared in "${escapeHtml(deleteName)}" (${formatBytes(deleteBytes)})
         </button>
       </div>
     </div>
   `;
+}
+
+function rerenderFolderPairCardInPlace(pairKey, focusSelector = '') {
+  const pair = state.foldersPairs.find((item) => getPairKey(item) === pairKey);
+  const existing = document.querySelector(`.folder-dup-card[data-pair-key="${CSS.escape(pairKey)}"]`);
+  if (!pair || !existing) {
+    return;
+  }
+  const wrapper = document.createElement('div');
+  wrapper.innerHTML = renderFolderPairCardHtml(pair).trim();
+  const replacement = wrapper.firstElementChild;
+  if (!replacement) {
+    return;
+  }
+  existing.replaceWith(replacement);
+  if (focusSelector) {
+    const focusEl = replacement.querySelector(focusSelector);
+    if (focusEl && typeof focusEl.focus === 'function') {
+      focusEl.focus();
+    }
+  }
 }
 
 function renderFolderPairs({ append = false, newPairs = [] } = {}) {
@@ -2509,6 +2793,7 @@ async function loadFolderPairs(append = false) {
   if (!append) {
     clearTimeout(state.pairsSearchTimer);
     state.foldersPairs = [];
+    state.pairChoices.clear();
     state.pairsOffset = 0;
   }
   const reqId = ++state.pairsRequestSeq;
@@ -2610,6 +2895,10 @@ async function loadDuplicateFolders(append = false, { silent = false } = {}) {
     clearTimeout(state.pairsSearchTimer);
     state.foldersData = [];
     state.foldersSummary = null;
+    if (!silent) {
+      state.folderSetChoices.clear();
+      state.folderSetQueued.clear();
+    }
     state.foldersOffset = 0;
     state.pairsOffset = 0;
     state.foldersError = null;
@@ -2626,6 +2915,7 @@ async function loadDuplicateFolders(append = false, { silent = false } = {}) {
   }
   updateFoldersPaginationControls();
   updatePairsPaginationControls();
+  updateFolderBatchActionBar();
 
   if (!append && !silent) {
     const sumEl = document.getElementById('folders-summary-bar');
@@ -2669,6 +2959,7 @@ async function loadDuplicateFolders(append = false, { silent = false } = {}) {
       state.foldersSummary = data.summary;
       const newPairs = Array.isArray(data.pairs) ? data.pairs : [];
       state.foldersPairs = newPairs;
+      state.pairChoices.clear();
       state.pairsOffset = newPairs.length;
     } else {
       const prevPairsSummary = state.foldersSummary;
@@ -2683,27 +2974,27 @@ async function loadDuplicateFolders(append = false, { silent = false } = {}) {
           }
         : data.summary;
     }
-    const newFolders = Array.isArray(data.folders) ? data.folders : [];
-    state.foldersOffset = nextOffset + newFolders.length;
+    const newSets = Array.isArray(data.folderSets) ? data.folderSets : [];
+    state.foldersOffset = nextOffset + newSets.length;
 
     const foldersBadge = document.getElementById('exact-folders-badge');
     const pairsBadge = document.getElementById('exact-pairs-badge');
     if (foldersBadge) {
-      foldersBadge.textContent = String(data.summary.totalFoldersWithDuplicates ?? 0);
+      foldersBadge.textContent = String(data.summary.totalFolderSets ?? data.summary.totalFoldersWithDuplicates ?? 0);
     }
     if (pairsBadge && ownsPairs) {
       pairsBadge.textContent = String(data.summary.totalPairs ?? 0);
     }
 
-    let firstAppendedFolder = null;
+    let firstAppendedSetId = null;
     if (append) {
-      const existing = new Set(state.foldersData.map((f) => f.folderPath));
-      const uniqueNew = newFolders.filter((f) => !existing.has(f.folderPath));
-      firstAppendedFolder = uniqueNew[0]?.folderPath || null;
+      const existing = new Set(state.foldersData.map((item) => item.setId));
+      const uniqueNew = newSets.filter((item) => !existing.has(item.setId));
+      firstAppendedSetId = uniqueNew[0]?.setId || null;
       state.foldersData = [...state.foldersData, ...uniqueNew];
       renderDuplicateFolders({ append: true, newFolders: uniqueNew });
     } else {
-      state.foldersData = newFolders;
+      state.foldersData = newSets;
       renderDuplicateFolders({ append: false });
       if (ownsPairs) {
         renderFolderPairs({ append: false });
@@ -2713,14 +3004,15 @@ async function loadDuplicateFolders(append = false, { silent = false } = {}) {
     const sumEl = document.getElementById('folders-summary-bar');
     if (sumEl) {
       const s = data.summary;
-      sumEl.textContent = `Showing ${state.foldersData.length.toLocaleString()} of ${Number(s.filteredFolders || 0).toLocaleString()} folder(s) · ${Number(s.totalRedundantFolders || 0).toLocaleString()} 100% redundant (${formatBytes(s.totalRedundantBytes || 0)} reclaimable)`;
+      const filteredSets = Number(s.filteredFolderSets ?? s.filteredFolders ?? 0);
+      const competingCount = Number(s.competingSetCount || 0);
+      const competingNote = competingCount > 0 ? ` (${competingCount.toLocaleString()} competing copy group(s))` : '';
+      sumEl.textContent = `Showing ${state.foldersData.length.toLocaleString()} of ${filteredSets.toLocaleString()} duplicate folder set(s)${competingNote} · ${Number(s.totalRedundantFolders || 0).toLocaleString()} 100% redundant folder(s) (${formatBytes(s.totalRedundantBytes || 0)} reclaimable)`;
     }
-    const remainingAfter = Math.max(0, Number(data.summary.filteredFolders || 0) - state.foldersOffset);
-    if (paginationHadFocus && (!data.summary.hasMore || remainingAfter <= 0)) {
+    const remainingAfter = Math.max(0, Number(data.summary.filteredFolderSets ?? data.summary.filteredFolders ?? 0) - state.foldersOffset);
+    if (paginationHadFocus && (!(data.summary.hasMoreSets ?? data.summary.hasMore) || remainingAfter <= 0)) {
       const container = document.getElementById('folders-list');
-      const selector = firstAppendedFolder
-        ? `.folder-dup-card[data-folder-path="${CSS.escape(firstAppendedFolder)}"]`
-        : '';
+      const selector = firstAppendedSetId ? `.folder-dup-card[data-set-id="${CSS.escape(firstAppendedSetId)}"]` : '';
       focusFirstAppendedGroup(container, selector, 'btn-refresh-exact');
     }
   } catch (error) {
@@ -2729,9 +3021,12 @@ async function loadDuplicateFolders(append = false, { silent = false } = {}) {
         const ownsPairs = pairsReqId === state.pairsRequestSeq;
         state.foldersError = error.message || 'Unknown error';
         state.foldersData = [];
+        state.folderSetChoices.clear();
+        state.folderSetQueued.clear();
         state.foldersOffset = 0;
         if (ownsPairs) {
           state.foldersPairs = [];
+          state.pairChoices.clear();
           state.foldersSummary = null;
           state.pairsOffset = 0;
         }
@@ -2753,6 +3048,7 @@ async function loadDuplicateFolders(append = false, { silent = false } = {}) {
             pairsEl.innerHTML = `<div class="card empty-state">Could not analyze overlapping folder pairs: ${escapeHtml(error.message)}</div>`;
           }
         }
+        updateFolderBatchActionBar();
         showToast(error.message);
       } else if (append) {
         showToast(error.message);
@@ -2766,6 +3062,7 @@ async function loadDuplicateFolders(append = false, { silent = false } = {}) {
       }
       updateFoldersPaginationControls();
       updatePairsPaginationControls();
+      updateFolderBatchActionBar();
     }
   }
 }
@@ -4861,7 +5158,7 @@ async function testImmichConnection(autoFillMappings = false) {
 
 function attachEventListeners() {
   document.querySelectorAll('.nav-item').forEach((btn) => {
-    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab, { preserveQueue: true }));
   });
 
   document.body.addEventListener('click', async (event) => {
@@ -4950,6 +5247,84 @@ function attachEventListeners() {
       return;
     }
 
+    const folderChoiceBtn = event.target.closest('.btn-folder-choice');
+    if (folderChoiceBtn) {
+      if (state.bulkDeleteRunning || state.bulkDeletePlanning || state.exactDeleting || state.isScanning) {
+        return;
+      }
+      const setId = folderChoiceBtn.dataset.setId || '';
+      const folderPath = folderChoiceBtn.dataset.folderPath || '';
+      const targetChoice = folderChoiceBtn.dataset.choice === 'delete' ? 'delete' : 'keep';
+      const set = state.foldersData.find((item) => item.setId === setId);
+      if (!set || !folderPath) {
+        return;
+      }
+      const choice = getFolderSetChoice(set);
+      if (set.kind === 'competing' && set.folders.length === 2) {
+        const other = set.folders.find((f) => f.folderPath !== folderPath);
+        if (other) {
+          if (targetChoice === 'keep') {
+            choice.keepFolders.clear();
+            choice.deleteFolders.clear();
+            choice.keepFolders.add(folderPath);
+            choice.deleteFolders.add(other.folderPath);
+          } else {
+            choice.keepFolders.clear();
+            choice.deleteFolders.clear();
+            choice.deleteFolders.add(folderPath);
+            choice.keepFolders.add(other.folderPath);
+          }
+        }
+      } else if (set.kind === 'competing') {
+        if (targetChoice === 'keep') {
+          choice.deleteFolders.delete(folderPath);
+          choice.keepFolders.add(folderPath);
+        } else {
+          if (choice.keepFolders.has(folderPath) && choice.keepFolders.size <= 1) {
+            showToast('At least 1 folder must remain as Keep — click Keep on another folder first.');
+            return;
+          }
+          choice.keepFolders.delete(folderPath);
+          choice.deleteFolders.add(folderPath);
+        }
+      } else if (targetChoice === 'keep') {
+        choice.deleteFolders.delete(folderPath);
+        choice.keepFolders.add(folderPath);
+      } else {
+        choice.keepFolders.delete(folderPath);
+        choice.deleteFolders.add(folderPath);
+      }
+      if (choice.deleteFolders.size === 0) {
+        state.folderSetQueued.delete(setId);
+      }
+      const focusSelector = `.btn-folder-choice[data-folder-path="${CSS.escape(folderPath)}"][data-choice="${targetChoice}"]`;
+      rerenderFolderSetCardInPlace(setId, focusSelector);
+      return;
+    }
+
+    const cleanFolderSetBtn = event.target.closest('.btn-clean-folder-set');
+    if (cleanFolderSetBtn) {
+      const setId = cleanFolderSetBtn.dataset.setId || '';
+      const set = state.foldersData.find((item) => item.setId === setId);
+      if (!set) {
+        return;
+      }
+      const choice = getFolderSetChoice(set);
+      const selection = buildFolderSetSelectionPayload(set, choice);
+      if (!selection) {
+        showToast('Mark at least 1 folder to Delete before applying.');
+        return;
+      }
+      await runBulkPlanAndExecute(
+        {
+          mode: 'folder-sets',
+          selections: [selection],
+        },
+        cleanFolderSetBtn,
+      );
+      return;
+    }
+
     const cleanFolderBtn = event.target.closest('.btn-clean-folder');
     if (cleanFolderBtn) {
       await runBulkPlanAndExecute(
@@ -4960,6 +5335,21 @@ function attachEventListeners() {
         },
         cleanFolderBtn,
       );
+      return;
+    }
+
+    const pairChoiceBtn = event.target.closest('.btn-pair-choice');
+    if (pairChoiceBtn) {
+      if (state.bulkDeleteRunning || state.bulkDeletePlanning || state.exactDeleting || state.isScanning) {
+        return;
+      }
+      const pairKey = pairChoiceBtn.dataset.pairKey || '';
+      const side = pairChoiceBtn.dataset.side === 'B' ? 'B' : 'A';
+      const targetChoice = pairChoiceBtn.dataset.choice === 'delete' ? 'delete' : 'keep';
+      const nextKeepSide = targetChoice === 'keep' ? side : side === 'A' ? 'B' : 'A';
+      state.pairChoices.set(pairKey, nextKeepSide);
+      const focusSelector = `.btn-pair-choice[data-side="${side}"][data-choice="${targetChoice}"]`;
+      rerenderFolderPairCardInPlace(pairKey, focusSelector);
       return;
     }
 
@@ -5217,6 +5607,32 @@ function attachEventListeners() {
   });
 
   document.body.addEventListener('change', (event) => {
+    if (event.target.classList.contains('folder-set-queue-cb')) {
+      const setId = event.target.dataset.setId || '';
+      const set = state.foldersData.find((item) => item.setId === setId);
+      if (!set) {
+        return;
+      }
+      const choice = getFolderSetChoice(set);
+      const selection = buildFolderSetSelectionPayload(set, choice);
+      if (event.target.checked && !selection) {
+        event.target.checked = false;
+        showToast('Mark at least 1 folder to Delete on this card before adding it to the batch.');
+        return;
+      }
+      if (event.target.checked) {
+        state.folderSetQueued.add(setId);
+      } else {
+        state.folderSetQueued.delete(setId);
+      }
+      const card = event.target.closest('.folder-dup-card');
+      if (card) {
+        card.classList.toggle('is-queued', event.target.checked);
+      }
+      updateFolderBatchActionBar();
+      return;
+    }
+
     if (event.target.classList.contains('exact-keep-toggle')) {
       const sha = event.target.dataset.sha;
       const filePath = event.target.dataset.path;
@@ -5535,6 +5951,71 @@ function attachEventListeners() {
   document.getElementById('folders-only-redundant').addEventListener('change', () => loadDuplicateFolders(false));
   document.getElementById('btn-folders-load-more').addEventListener('click', () => {
     loadDuplicateFolders(true);
+  });
+  document.getElementById('btn-folders-queue-recommended')?.addEventListener('click', () => {
+    if (state.bulkDeleteRunning || state.bulkDeletePlanning || state.exactDeleting || state.isScanning) {
+      return;
+    }
+    let added = 0;
+    for (const set of state.foldersData) {
+      const choice = getFolderSetChoice(set);
+      const est = estimateFolderSetDeletion(set, choice);
+      const selection = buildFolderSetSelectionPayload(set, choice);
+      if (selection && !est.targetsPreferred) {
+        state.folderSetQueued.add(set.setId);
+        const card = document.querySelector(`.folder-dup-card[data-set-id="${CSS.escape(set.setId)}"]`);
+        if (card) {
+          card.classList.add('is-queued');
+          const cb = card.querySelector('.folder-set-queue-cb');
+          if (cb) {
+            cb.checked = true;
+          }
+        }
+        added += 1;
+      }
+    }
+    updateFolderBatchActionBar();
+    if (added === 0) {
+      showToast('No non-preferred duplicate folder sets are currently loaded to queue.');
+    }
+  });
+  document.getElementById('btn-folders-clear-queue')?.addEventListener('click', () => {
+    state.folderSetQueued.clear();
+    document.querySelectorAll('#folders-list .folder-dup-card.is-queued').forEach((card) => {
+      card.classList.remove('is-queued');
+    });
+    document.querySelectorAll('#folders-list .folder-set-queue-cb').forEach((cb) => {
+      cb.checked = false;
+    });
+    updateFolderBatchActionBar();
+  });
+  document.getElementById('btn-folders-apply-batch')?.addEventListener('click', async (event) => {
+    const selections = [];
+    for (const set of state.foldersData) {
+      if (!state.folderSetQueued.has(set.setId)) {
+        continue;
+      }
+      const choice = getFolderSetChoice(set);
+      const selection = buildFolderSetSelectionPayload(set, choice);
+      if (selection) {
+        selections.push(selection);
+      }
+    }
+    if (selections.length === 0) {
+      showToast('Queue at least 1 duplicate folder set before applying a batch.');
+      return;
+    }
+    if (selections.length > 500) {
+      showToast('A single batch supports up to 500 folder sets — please apply in smaller batches.');
+      return;
+    }
+    await runBulkPlanAndExecute(
+      {
+        mode: 'folder-sets',
+        selections,
+      },
+      event.currentTarget,
+    );
   });
 
   document.getElementById('pairs-search')?.addEventListener('input', () => {

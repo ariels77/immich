@@ -1811,6 +1811,73 @@ test('Stage 1 API covers /api/duplicates/folders, /api/duplicates/bulk-plan, /ap
     });
     assert.equal(restoreBatchRes.status, 200);
     assert.equal((await restoreBatchRes.json()).restored.length, 2);
+
+    const foldersAfterRestore = await (await fetch(`${base}/api/duplicates/folders`)).json();
+    assert.ok(Array.isArray(foldersAfterRestore.folderSets));
+    const competingSet = foldersAfterRestore.folderSets.find(
+      (s) => s.kind === 'competing' && s.folders.some((f) => f.folderPath === prefDir),
+    );
+    assert.ok(competingSet);
+    assert.deepEqual(competingSet.defaultKeepFolders, [prefDir]);
+    assert.deepEqual(competingSet.defaultDeleteFolders, [fullMirror]);
+
+    const invalidSetsRes = await fetch(`${base}/api/duplicates/bulk-plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'folder-sets',
+        selections: [{ keepFolders: [prefDir], deleteFolders: [prefDir] }],
+      }),
+    });
+    assert.equal(invalidSetsRes.status, 400);
+
+    const planSetsRes = await fetch(`${base}/api/duplicates/bulk-plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'folder-sets',
+        selections: [{ keepFolders: [prefDir], deleteFolders: [fullMirror], includeSubtrees: false }],
+      }),
+    });
+    assert.equal(planSetsRes.status, 200);
+    const planSets = await planSetsRes.json();
+    assert.equal(planSets.fileCount, 2);
+    assert.ok(planSets.planToken);
+
+    const tokenlessExec = await fetch(`${base}/api/duplicates/bulk-soft-delete?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'folder-sets',
+        selections: [{ keepFolders: [prefDir], deleteFolders: [fullMirror], includeSubtrees: false }],
+      }),
+    });
+    assert.equal(tokenlessExec.status, 400);
+
+    const staleExec = await fetch(`${base}/api/duplicates/bulk-soft-delete?wait=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'folder-sets',
+        selections: [{ keepFolders: [prefDir], deleteFolders: [fullMirror], includeSubtrees: false }],
+        expectedPlanToken: 'stale-token',
+      }),
+    });
+    assert.equal(staleExec.status, 409);
+
+    const execSets = await (
+      await fetch(`${base}/api/duplicates/bulk-soft-delete?wait=true`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'folder-sets',
+          selections: [{ keepFolders: [prefDir], deleteFolders: [fullMirror], includeSubtrees: false }],
+          expectedPlanToken: planSets.planToken,
+        }),
+      })
+    ).json();
+    assert.equal(execSets.started, true);
+    assert.equal(execSets.deletedCount, 2);
   } finally {
     await app.close();
     await rm(tempRoot, { recursive: true, force: true });

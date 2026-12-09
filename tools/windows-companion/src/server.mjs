@@ -1229,6 +1229,10 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
           ...body,
           softDeleteMode: deleteMode,
         });
+        if (plan.mode === 'folder-sets' && !(typeof body.expectedPlanToken === 'string' && body.expectedPlanToken.length > 0)) {
+          sendError(res, 400, 'expectedPlanToken from a dry-run preview is required for folder-sets bulk soft-delete');
+          return;
+        }
         if (
           typeof body.expectedPlanToken === 'string' &&
           body.expectedPlanToken.length > 0 &&

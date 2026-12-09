@@ -998,3 +998,295 @@ test('Stage 1 edge cases cover 3-level wrapper pruning, subtree redundant-byte d
   }
 });
 
+test('buildDuplicateFoldersReport groups competing folder sets cleanly and planBulkDuplicateSoftDelete enforces folder-sets safety and validation', async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-foldersets-'));
+  let db;
+  try {
+    const prefTrip = path.join(tempRoot, 'Photos', '2023', 'Trip');
+    const oldPcTrip = path.join(tempRoot, 'OldPC', '2023', 'Trip');
+    const usbTrip = path.join(tempRoot, 'USB', 'Trip');
+    const bigAlbum = path.join(tempRoot, 'Albums', 'BigAlbum');
+    const smallSubset = path.join(tempRoot, 'Temp', 'SmallSubset');
+    const albumA = path.join(tempRoot, 'Sorted', 'Jan');
+    const albumB = path.join(tempRoot, 'Sorted', 'Feb');
+    const albumC = path.join(tempRoot, 'Sorted', 'Mar');
+    const scatteredHub = path.join(tempRoot, 'UnsortedDump');
+    const treeKeepRoot = path.join(tempRoot, 'KeepTree');
+    const treeKeepSub1 = path.join(treeKeepRoot, 'SubA');
+    const treeKeepSub2 = path.join(treeKeepRoot, 'SubB');
+    const treeCopyRoot = path.join(tempRoot, 'CopyTree');
+    const treeCopySub1 = path.join(treeCopyRoot, 'SubA');
+    const treeCopySub2 = path.join(treeCopyRoot, 'SubB');
+
+    for (const dir of [
+      prefTrip,
+      oldPcTrip,
+      usbTrip,
+      bigAlbum,
+      smallSubset,
+      albumA,
+      albumB,
+      albumC,
+      scatteredHub,
+      treeKeepSub1,
+      treeKeepSub2,
+      treeCopySub1,
+      treeCopySub2,
+    ]) {
+      await mkdir(dir, { recursive: true });
+    }
+
+    for (let i = 1; i <= 3; i += 1) {
+      const payload = Buffer.alloc(1000 * i, i);
+      await writeFile(path.join(prefTrip, `trip_${i}.jpg`), payload);
+      await writeFile(path.join(oldPcTrip, `trip_${i}.jpg`), payload);
+      await writeFile(path.join(usbTrip, `trip_${i}.jpg`), payload);
+    }
+
+    for (let i = 1; i <= 4; i += 1) {
+      const payload = Buffer.alloc(600, 10 + i);
+      await writeFile(path.join(bigAlbum, `big_${i}.jpg`), payload);
+    }
+    await writeFile(path.join(smallSubset, 'big_1.jpg'), Buffer.alloc(600, 11));
+
+    const janBytes = Buffer.alloc(700, 21);
+    const febBytes = Buffer.alloc(700, 22);
+    const marBytes = Buffer.alloc(700, 23);
+    await writeFile(path.join(albumA, 'jan.jpg'), janBytes);
+    await writeFile(path.join(albumB, 'feb.jpg'), febBytes);
+    await writeFile(path.join(albumC, 'mar.jpg'), marBytes);
+    await writeFile(path.join(scatteredHub, 'jan.jpg'), janBytes);
+    await writeFile(path.join(scatteredHub, 'feb.jpg'), febBytes);
+    await writeFile(path.join(scatteredHub, 'mar.jpg'), marBytes);
+
+    const t1 = Buffer.alloc(900, 31);
+    const t2 = Buffer.alloc(900, 32);
+    await writeFile(path.join(treeKeepSub1, 't1.jpg'), t1);
+    await writeFile(path.join(treeKeepSub2, 't2.jpg'), t2);
+    await writeFile(path.join(treeCopySub1, 't1.jpg'), t1);
+    await writeFile(path.join(treeCopySub2, 't2.jpg'), t2);
+
+    db = new CompanionDatabase(path.join(tempRoot, 'companion.db'));
+    await scanScope({ db, scope: 'source', roots: [tempRoot] });
+
+    const direct = buildDuplicateFoldersReport(db, [prefTrip, treeKeepRoot], {
+      includeSubtrees: false,
+      limit: 200,
+    });
+    assert.ok(direct.summary.competingSetCount >= 3);
+
+    const tripSet = direct.folderSets.find(
+      (s) => s.kind === 'competing' && s.folders.some((f) => f.folderPath === prefTrip),
+    );
+    assert.ok(tripSet);
+    assert.equal(tripSet.folders.length, 3);
+    assert.deepEqual(tripSet.defaultKeepFolders, [prefTrip]);
+    assert.equal(tripSet.defaultDeleteFolders.length, 2);
+    assert.ok(tripSet.defaultDeleteFolders.includes(oldPcTrip));
+    assert.ok(tripSet.defaultDeleteFolders.includes(usbTrip));
+    assert.equal(tripSet.reclaimableFiles, 6);
+
+    const subsetSet = direct.folderSets.find(
+      (s) => s.kind === 'competing' && s.folders.some((f) => f.folderPath === smallSubset),
+    );
+    assert.ok(subsetSet);
+    assert.equal(subsetSet.folders.length, 2);
+    assert.deepEqual(subsetSet.defaultKeepFolders, [bigAlbum]);
+    assert.deepEqual(subsetSet.defaultDeleteFolders, [smallSubset]);
+
+    const hubSet = direct.folderSets.find((s) => s.folders.some((f) => f.folderPath === scatteredHub));
+    assert.ok(hubSet);
+    assert.equal(hubSet.kind, 'redundant-folder');
+    assert.equal(hubSet.counterpartFolderCount, 3);
+    assert.deepEqual(hubSet.defaultKeepFolders, [scatteredHub]);
+    assert.deepEqual(hubSet.defaultDeleteFolders, []);
+
+    const onlyRedundant = buildDuplicateFoldersReport(db, [prefTrip], {
+      includeSubtrees: false,
+      onlyRedundant: true,
+      limit: 200,
+    });
+    assert.ok(onlyRedundant.folderSets.every((s) => s.hasFullyRedundant));
+
+    const searched = buildDuplicateFoldersReport(db, [prefTrip], {
+      includeSubtrees: false,
+      search: 'usbtrip'.replace('usbtrip', 'usb'),
+      limit: 200,
+    });
+    assert.equal(searched.folderSets.length, 1);
+    assert.equal(searched.folderSets[0].setId, tripSet.setId);
+
+    for (const sortBy of ['size', 'percent', 'count', 'bytes']) {
+      const sorted = buildDuplicateFoldersReport(db, [prefTrip], { sortBy, limit: 200 });
+      assert.equal(sorted.summary.filteredFolderSets, direct.summary.filteredFolderSets);
+    }
+
+    const paged = buildDuplicateFoldersReport(db, [prefTrip], { limit: 2, offset: 0 });
+    assert.equal(paged.folderSets.length, 2);
+    assert.equal(paged.summary.hasMoreSets, true);
+
+    const treeReport = buildDuplicateFoldersReport(db, [prefTrip, treeKeepRoot], {
+      includeSubtrees: true,
+      limit: 200,
+    });
+    const treeSet = treeReport.folderSets.find(
+      (s) =>
+        s.kind === 'competing' &&
+        s.folders.some((f) => f.folderPath === treeKeepRoot) &&
+        s.folders.some((f) => f.folderPath === treeCopyRoot),
+    );
+    assert.ok(treeSet);
+    assert.deepEqual(treeSet.defaultKeepFolders, [treeKeepRoot]);
+    assert.deepEqual(treeSet.defaultDeleteFolders, [treeCopyRoot]);
+    assert.equal(
+      treeReport.folderSets.some(
+        (s) =>
+          s.kind === 'competing' &&
+          s.folders.some((f) => f.folderPath === treeKeepSub1) &&
+          s.folders.some((f) => f.folderPath === treeCopySub1),
+      ),
+      false,
+    );
+
+    const flippedPlan = planBulkDuplicateSoftDelete(db, [prefTrip], {
+      mode: 'folder-sets',
+      selections: [{ keepFolders: [oldPcTrip], deleteFolders: [prefTrip], includeSubtrees: false }],
+    });
+    assert.equal(flippedPlan.fileCount, 3);
+    assert.equal(flippedPlan.preferredFolderFileCount, 3);
+    assert.equal(flippedPlan.warnings.length, 1);
+    assert.ok(flippedPlan.paths.every((p) => p.startsWith(prefTrip)));
+
+    const batchPlan = planBulkDuplicateSoftDelete(db, [prefTrip, treeKeepRoot], {
+      mode: 'folder-sets',
+      selections: [
+        { keepFolders: [prefTrip], deleteFolders: [oldPcTrip, usbTrip], includeSubtrees: false },
+        { keepFolders: [bigAlbum], deleteFolders: [smallSubset], includeSubtrees: false },
+        { keepFolders: [], deleteFolders: [scatteredHub], includeSubtrees: false },
+        { keepFolders: [treeKeepRoot], deleteFolders: [treeCopyRoot], includeSubtrees: true },
+      ],
+    });
+    assert.equal(batchPlan.fileCount, 6 + 1 + 3 + 2);
+    assert.equal(batchPlan.preferredFolderFileCount, 0);
+    assert.match(batchPlan.summaryLabel, /Apply 4 duplicate folder set choices/);
+
+    assert.throws(
+      () => planBulkDuplicateSoftDelete(db, [], { mode: 'folder-sets', selections: [] }),
+      (err) => err.statusCode === 400,
+    );
+    assert.throws(
+      () => planBulkDuplicateSoftDelete(db, [], { mode: 'folder-sets', selections: [null] }),
+      (err) => err.statusCode === 400,
+    );
+    assert.throws(
+      () =>
+        planBulkDuplicateSoftDelete(db, [], {
+          mode: 'folder-sets',
+          selections: [{ keepFolders: [prefTrip], deleteFolders: [] }],
+        }),
+      (err) => err.statusCode === 400,
+    );
+    assert.throws(
+      () =>
+        planBulkDuplicateSoftDelete(db, [], {
+          mode: 'folder-sets',
+          selections: [{ keepFolders: [prefTrip], deleteFolders: [prefTrip] }],
+        }),
+      (err) => err.statusCode === 400,
+    );
+    assert.throws(
+      () =>
+        planBulkDuplicateSoftDelete(db, [], {
+          mode: 'folder-sets',
+          selections: [{ keepFolders: [treeKeepSub1], deleteFolders: [treeKeepRoot], includeSubtrees: true }],
+        }),
+      (err) => err.statusCode === 400,
+    );
+    assert.throws(
+      () =>
+        planBulkDuplicateSoftDelete(db, [], {
+          mode: 'folder-sets',
+          selections: [
+            { keepFolders: [treeKeepRoot], deleteFolders: [treeCopyRoot], includeSubtrees: true },
+            { keepFolders: [], deleteFolders: [treeKeepSub1], includeSubtrees: false },
+          ],
+        }),
+      (err) => err.statusCode === 400,
+    );
+    assert.throws(
+      () =>
+        planBulkDuplicateSoftDelete(db, [], {
+          mode: 'folder-sets',
+          selections: Array.from({ length: 501 }, () => ({ keepFolders: [], deleteFolders: [scatteredHub] })),
+        }),
+      (err) => err.statusCode === 400,
+    );
+
+    const allThreeDeleted = planBulkDuplicateSoftDelete(db, [], {
+      mode: 'folder-sets',
+      selections: [
+        { keepFolders: [], deleteFolders: [oldPcTrip] },
+        { keepFolders: [], deleteFolders: [prefTrip] },
+        { keepFolders: [], deleteFolders: [usbTrip] },
+      ],
+    });
+    assert.equal(allThreeDeleted.fileCount, 0);
+
+    const twoOfThreeDeleted = planBulkDuplicateSoftDelete(db, [], {
+      mode: 'folder-sets',
+      selections: [
+        { keepFolders: [], deleteFolders: [oldPcTrip] },
+        { keepFolders: [], deleteFolders: [usbTrip] },
+      ],
+    });
+    assert.equal(twoOfThreeDeleted.fileCount, 6);
+    assert.ok(twoOfThreeDeleted.paths.every((p) => !p.startsWith(prefTrip)));
+
+    for (const [keepPath, deletePath] of [[`${prefTrip}${path.sep}`, prefTrip]]) {
+      assert.throws(
+        () =>
+          planBulkDuplicateSoftDelete(db, [], {
+            mode: 'folder-sets',
+            selections: [{ keepFolders: [keepPath], deleteFolders: [deletePath] }],
+          }),
+        (err) => err.statusCode === 400 && /must not overlap/.test(err.message),
+      );
+    }
+
+    const pageOne = buildDuplicateFoldersReport(db, [prefTrip], { limit: 2, offset: 0, sortBy: 'size' });
+    const pageTwo = buildDuplicateFoldersReport(db, [prefTrip], { limit: 2, offset: 2, sortBy: 'size' });
+    const pagedIds = [...pageOne.folderSets, ...pageTwo.folderSets].map((s) => s.setId);
+    assert.equal(new Set(pagedIds).size, pagedIds.length);
+    const beyond = buildDuplicateFoldersReport(db, [prefTrip], { limit: 2, offset: 500 });
+    assert.equal(beyond.folderSets.length, 0);
+    assert.equal(beyond.summary.hasMoreSets, false);
+
+    assert.throws(
+      () =>
+        planBulkDuplicateSoftDelete(db, [], {
+          mode: 'folder-sets',
+          selections: [{ keepFolders: [prefTrip], deleteFolders: [prefTrip] }],
+        }),
+      (err) => err.statusCode === 400 && err.message.includes(prefTrip),
+    );
+
+    assert.throws(
+      () =>
+        planBulkDuplicateSoftDelete(db, [], {
+          mode: 'folder-sets',
+          selections: [
+            {
+              keepFolders: [prefTrip],
+              deleteFolders: Array.from({ length: 101 }, (_, i) => path.join(tempRoot, `extra-${i}`)),
+            },
+          ],
+        }),
+      (err) => err.statusCode === 400,
+    );
+  } finally {
+    if (db) {
+      db.close();
+    }
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});

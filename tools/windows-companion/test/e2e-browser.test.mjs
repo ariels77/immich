@@ -963,8 +963,21 @@ test(
       await page.waitFor("document.querySelector('#folders-list').textContent.includes('FullMirror')", 10_000);
       assert.equal(await page.evaluate("document.getElementById('exact-tab-folders').getAttribute('tabindex')"), '0');
       assert.equal(await page.evaluate("document.getElementById('exact-tab-groups').getAttribute('tabindex')"), '-1');
+      assert.ok(await page.evaluate("document.querySelector('#folders-list').textContent.includes('2 Competing Folders')"));
       assert.ok(await page.evaluate("document.querySelector('#folders-list').textContent.includes('100% Redundant')"));
       assert.ok(await page.evaluate("document.querySelector('#folders-list').textContent.includes('1 unique kept')"));
+      assert.equal(
+        await page.evaluate(
+          `document.querySelector('.folder-choice-row[data-folder-path=' + JSON.stringify(${JSON.stringify(prefDir)}) + ']').classList.contains('is-keep')`,
+        ),
+        true,
+      );
+      assert.equal(
+        await page.evaluate(
+          `document.querySelector('.folder-choice-row[data-folder-path=' + JSON.stringify(${JSON.stringify(fullMirrorDir)}) + ']').classList.contains('is-delete')`,
+        ),
+        true,
+      );
 
       await page.evaluate(`(() => {
         const btn = document.querySelector('#folders-list .folder-sample-thumb[data-preview-url]');
@@ -975,7 +988,14 @@ test(
       await page.waitFor("document.querySelector('#lightbox').classList.contains('hidden')", 10_000);
 
       await page.evaluate(
-        `document.querySelector('.btn-clean-folder[data-folder-path=' + JSON.stringify(${JSON.stringify(prefDir)}) + ']').click()`,
+        `document.querySelector('.btn-folder-choice[data-folder-path=' + JSON.stringify(${JSON.stringify(prefDir)}) + '][data-choice="delete"]').click()`,
+      );
+      await page.waitFor(
+        `document.querySelector('.folder-choice-row[data-folder-path=' + JSON.stringify(${JSON.stringify(prefDir)}) + ']').classList.contains('is-delete') && document.querySelector('.folder-choice-row[data-folder-path=' + JSON.stringify(${JSON.stringify(fullMirrorDir)}) + ']').classList.contains('is-keep')`,
+        10_000,
+      );
+      await page.evaluate(
+        `document.querySelector('.folder-choice-row[data-folder-path=' + JSON.stringify(${JSON.stringify(prefDir)}) + ']').closest('.folder-dup-card').querySelector('.btn-clean-folder-set').click()`,
       );
       await page.waitFor("!document.querySelector('#confirm-modal').classList.contains('hidden')", 10_000);
       const prefWarnText = await page.getText('#confirm-modal-warning');
@@ -983,7 +1003,15 @@ test(
       await page.click('#confirm-modal-cancel');
       await page.waitFor("document.querySelector('#confirm-modal').classList.contains('hidden')", 10_000);
       await page.waitFor(
-        `document.activeElement === document.querySelector('.btn-clean-folder[data-folder-path=' + JSON.stringify(${JSON.stringify(prefDir)}) + ']')`,
+        `document.activeElement === document.querySelector('.folder-choice-row[data-folder-path=' + JSON.stringify(${JSON.stringify(prefDir)}) + ']').closest('.folder-dup-card').querySelector('.btn-clean-folder-set')`,
+        10_000,
+      );
+
+      await page.evaluate(
+        `document.querySelector('.btn-folder-choice[data-folder-path=' + JSON.stringify(${JSON.stringify(prefDir)}) + '][data-choice="keep"]').click()`,
+      );
+      await page.waitFor(
+        `document.querySelector('.folder-choice-row[data-folder-path=' + JSON.stringify(${JSON.stringify(prefDir)}) + ']').classList.contains('is-keep') && document.querySelector('.folder-choice-row[data-folder-path=' + JSON.stringify(${JSON.stringify(fullMirrorDir)}) + ']').classList.contains('is-delete')`,
         10_000,
       );
 
@@ -997,16 +1025,16 @@ test(
         sel.value = 'size';
         sel.dispatchEvent(new Event('change', { bubbles: true }));
       })()`);
-      await page.waitFor("document.querySelectorAll('#folders-list .btn-clean-folder').length >= 4", 10_000);
+      await page.waitFor("document.querySelectorAll('#folders-list .btn-clean-folder-set').length >= 4", 10_000);
 
       await page.click('#folders-only-redundant');
       await page.waitFor(
-        `document.querySelector('.btn-clean-folder[data-folder-path=' + JSON.stringify(${JSON.stringify(fullMirrorDir)}) + ']') !== null && document.querySelector('.btn-clean-folder[data-folder-path=' + JSON.stringify(${JSON.stringify(partialDumpDir)}) + ']') === null`,
+        `document.querySelector('.folder-choice-row[data-folder-path=' + JSON.stringify(${JSON.stringify(fullMirrorDir)}) + ']') !== null && document.querySelector('.folder-choice-row[data-folder-path=' + JSON.stringify(${JSON.stringify(partialDumpDir)}) + ']') === null`,
         10_000,
       );
       await page.click('#folders-only-redundant');
       await page.waitFor(
-        `document.querySelector('.btn-clean-folder[data-folder-path=' + JSON.stringify(${JSON.stringify(partialDumpDir)}) + ']') !== null`,
+        `document.querySelector('.folder-choice-row[data-folder-path=' + JSON.stringify(${JSON.stringify(partialDumpDir)}) + ']') !== null`,
         10_000,
       );
 
@@ -1014,30 +1042,46 @@ test(
       await page.waitFor("document.querySelector('#folders-list').textContent.includes('2 folders in tree')", 10_000);
       await page.click('#folders-include-subtrees');
       await page.waitFor(
-        "document.querySelectorAll('#folders-list .btn-clean-folder').length > 0 && !document.querySelector('#folders-list').textContent.includes('2 folders in tree')",
+        "document.querySelectorAll('#folders-list .btn-clean-folder-set').length > 0 && !document.querySelector('#folders-list').textContent.includes('2 folders in tree')",
         10_000,
       );
 
-      await page.evaluate(
-        `document.querySelector('.btn-clean-folder[data-folder-path=' + JSON.stringify(${JSON.stringify(fullMirrorDir)}) + ']').click()`,
+      await page.click('#btn-folders-queue-recommended');
+      await page.waitFor(
+        "document.querySelectorAll('#folders-list .folder-set-queue-cb:checked').length >= 2 && !document.querySelector('#btn-folders-apply-batch').disabled",
+        10_000,
       );
+      await page.click('#btn-folders-clear-queue');
+      await page.waitFor(
+        "document.querySelectorAll('#folders-list .folder-set-queue-cb:checked').length === 0 && document.querySelector('#btn-folders-apply-batch').disabled",
+        10_000,
+      );
+
+      await page.evaluate(`(() => {
+        const c1 = document.querySelector('.folder-choice-row[data-folder-path=' + JSON.stringify(${JSON.stringify(fullMirrorDir)}) + ']').closest('.folder-dup-card').querySelector('.folder-set-queue-cb');
+        const c2 = document.querySelector('.folder-choice-row[data-folder-path=' + JSON.stringify(${JSON.stringify(partialDumpDir)}) + ']').closest('.folder-dup-card').querySelector('.folder-set-queue-cb');
+        c1.click();
+        c2.click();
+      })()`);
+      await page.waitFor(
+        "document.querySelectorAll('#folders-list .folder-set-queue-cb:checked').length === 2 && document.querySelector('#btn-folders-apply-batch').textContent.includes('2 Sets')",
+        10_000,
+      );
+      await page.click('#btn-folders-apply-batch');
       await page.waitFor("!document.querySelector('#confirm-modal').classList.contains('hidden')", 10_000);
-      const mirrorMsg = await page.getText('#confirm-modal-message');
-      assert.ok(mirrorMsg.includes('3 file(s)'));
+      const batchMsg = await page.getText('#confirm-modal-message');
+      assert.ok(batchMsg.includes('4 file(s)'));
       await page.click('#confirm-modal-ok');
-      await page.waitFor("!document.querySelector('#folders-list').textContent.includes('FullMirror')", 10_000);
+      await page.waitFor(
+        "!document.querySelector('#folders-list').textContent.includes('FullMirror') && !document.querySelector('#folders-list').textContent.includes('PartialDump')",
+        10_000,
+      );
       assert.equal(await fileExists(mirror1), false);
       assert.equal(await fileExists(mirror2), false);
       assert.equal(await fileExists(mirror3), false);
-
-      await page.evaluate(
-        `document.querySelector('.btn-clean-folder[data-folder-path=' + JSON.stringify(${JSON.stringify(partialDumpDir)}) + ']').click()`,
-      );
-      await page.waitFor("!document.querySelector('#confirm-modal').classList.contains('hidden')", 10_000);
-      await page.click('#confirm-modal-ok');
-      await page.waitFor("!document.querySelector('#folders-list').textContent.includes('PartialDump')", 10_000);
       assert.equal(await fileExists(partialDup), false);
       assert.equal(await fileExists(partialUnique), true);
+      assert.equal(await fileExists(prefImg1), true);
 
       await page.click('[data-exact-view="pairs"]');
       await page.waitFor("document.querySelectorAll('#pairs-list .btn-clean-pair').length >= 2", 10_000);
@@ -1046,6 +1090,17 @@ test(
       await page.setValue('#pairs-search', 'Sub1');
       await page.waitFor("document.querySelectorAll('#pairs-list .folder-dup-card').length === 1", 10_000);
       assert.equal(await page.evaluate("document.querySelector('#exact-pairs-badge').innerText.trim()"), '2');
+
+      await page.evaluate("document.querySelector('#pairs-list .btn-pair-choice[data-side=\"B\"][data-choice=\"keep\"]').click()");
+      await page.waitFor(
+        "document.querySelector('#pairs-list .btn-pair-choice[data-side=\"B\"][data-choice=\"keep\"]').getAttribute('aria-pressed') === 'true'",
+        10_000,
+      );
+      await page.evaluate("document.querySelector('#pairs-list .btn-pair-choice[data-side=\"A\"][data-choice=\"keep\"]').click()");
+      await page.waitFor(
+        "document.querySelector('#pairs-list .btn-pair-choice[data-side=\"A\"][data-choice=\"keep\"]').getAttribute('aria-pressed') === 'true'",
+        10_000,
+      );
 
       await page.evaluate("document.querySelector('#pairs-list .btn-clean-pair').click()");
       await page.waitFor("!document.querySelector('#confirm-modal').classList.contains('hidden')", 10_000);

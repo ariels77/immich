@@ -346,6 +346,23 @@ function isDirInsideKey(dirKey, targetKey, targetWithSep) {
   return dirKey === targetKey || dirKey.startsWith(targetWithSep);
 }
 
+function keyOrAncestorInSet(dirKey, keySet) {
+  if (keySet.size === 0) {
+    return false;
+  }
+  if (keySet.has(dirKey)) {
+    return true;
+  }
+  let index = dirKey.indexOf(path.sep);
+  while (index !== -1) {
+    if (keySet.has(dirKey.slice(0, index)) || keySet.has(dirKey.slice(0, index + 1))) {
+      return true;
+    }
+    index = dirKey.indexOf(path.sep, index + 1);
+  }
+  return false;
+}
+
 function collectAncestorFolders(dirPath, rootPath) {
   const rootKey = normalizeComparePath(rootPath);
   const rootWithSep = withTrailingSep(rootKey);
@@ -573,13 +590,22 @@ export function buildDuplicateFoldersReport(
           duplicateFiles: 0,
           duplicateBytes: 0,
           seenHashes: new Set(),
+          hashStats: new Map(),
           counterparts: new Map(),
           sampleFiles: [],
         };
         folderEntries.set(dirKey, entry);
       }
+      const fileSize = Number(file.size || 0);
       entry.duplicateFiles += 1;
-      entry.duplicateBytes += Number(file.size || 0);
+      entry.duplicateBytes += fileSize;
+      const prevHashStat = entry.hashStats.get(file.sha256);
+      if (prevHashStat) {
+        prevHashStat.count += 1;
+        prevHashStat.bytes += fileSize;
+      } else {
+        entry.hashStats.set(file.sha256, { count: 1, bytes: fileSize });
+      }
       pushSampleFile(entry.sampleFiles, file);
       if (!entry.seenHashes.has(file.sha256)) {
         entry.seenHashes.add(file.sha256);
@@ -637,6 +663,7 @@ export function buildDuplicateFoldersReport(
       }
       const dirKey = getDirKey(file);
       const chain = ancestorCache.get(dirKey) || [];
+      const fileSize = Number(file.size || 0);
       for (const node of chain) {
         const agg = subtreeTotals.get(node.key);
         let hasExternal = false;
@@ -660,13 +687,21 @@ export function buildDuplicateFoldersReport(
             duplicateFiles: 0,
             duplicateBytes: 0,
             seenHashes: new Set(),
+            hashStats: new Map(),
             counterparts: new Map(),
             sampleFiles: [],
           };
           folderEntries.set(agg.folderKey, entry);
         }
         entry.duplicateFiles += 1;
-        entry.duplicateBytes += Number(file.size || 0);
+        entry.duplicateBytes += fileSize;
+        const prevHashStat = entry.hashStats.get(file.sha256);
+        if (prevHashStat) {
+          prevHashStat.count += 1;
+          prevHashStat.bytes += fileSize;
+        } else {
+          entry.hashStats.set(file.sha256, { count: 1, bytes: fileSize });
+        }
         pushSampleFile(entry.sampleFiles, file);
         if (!entry.seenHashes.has(file.sha256)) {
           entry.seenHashes.add(file.sha256);
@@ -712,6 +747,7 @@ export function buildDuplicateFoldersReport(
   let totalRedundantFolders = 0;
   let totalFoldersWithDuplicates = 0;
   let totalRedundantBytes = 0;
+  const allFolderMetaByKey = new Map();
   const folders = [];
 
   for (const entry of folderEntries.values()) {
@@ -743,13 +779,6 @@ export function buildDuplicateFoldersReport(
       }
     }
 
-    if (onlyRedundant && !isFullyRedundant) {
-      continue;
-    }
-    if (normalizedSearch && !entry.folderPath.toLowerCase().includes(normalizedSearch)) {
-      continue;
-    }
-
     const topCounterpartFolders = [...entry.counterparts.entries()]
       .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
       .slice(0, 3)
@@ -759,7 +788,7 @@ export function buildDuplicateFoldersReport(
         isPreferred: Number.isFinite(getPreferredRankFromKey(otherKey, compiledPreferred)),
       }));
 
-    folders.push({
+    const folderMeta = {
       folderPath: entry.folderPath,
       includeSubtrees: Boolean(includeSubtrees),
       subfolderCount: entry.subfolderCount,
@@ -775,7 +804,17 @@ export function buildDuplicateFoldersReport(
       preferredRank: isPreferred ? prefRank + 1 : null,
       topCounterpartFolders,
       sampleFiles: entry.sampleFiles,
-    });
+    };
+    allFolderMetaByKey.set(entry.folderKey, folderMeta);
+
+    if (onlyRedundant && !isFullyRedundant) {
+      continue;
+    }
+    if (normalizedSearch && !entry.folderPath.toLowerCase().includes(normalizedSearch)) {
+      continue;
+    }
+
+    folders.push(folderMeta);
   }
 
   folders.sort((a, b) => {
@@ -810,7 +849,20 @@ export function buildDuplicateFoldersReport(
     );
   });
 
+  const folderSetsResult = buildFolderSets({
+    folderEntries,
+    allFolderMetaByKey,
+    redundantKeySet,
+    parentSubtree,
+    includeSubtrees: Boolean(includeSubtrees),
+    sortBy,
+    onlyRedundant: Boolean(onlyRedundant),
+    normalizedSearch,
+  });
+
   const pagedFolders = safeLimit === 0 ? [] : folders.slice(safeOffset, safeOffset + safeLimit);
+  const pagedFolderSets =
+    safeLimit === 0 ? [] : folderSetsResult.filteredSets.slice(safeOffset, safeOffset + safeLimit);
   const pagedPairs =
     safePairLimit === 0 ? [] : filteredPairs.slice(safePairOffset, safePairOffset + safePairLimit);
 
@@ -820,18 +872,575 @@ export function buildDuplicateFoldersReport(
       totalRedundantFolders,
       totalRedundantBytes,
       filteredFolders: folders.length,
+      totalFolderSets: folderSetsResult.totalFolderSets,
+      filteredFolderSets: folderSetsResult.filteredSets.length,
+      competingSetCount: folderSetsResult.competingSetCount,
       totalPairs: allPairs.length,
       filteredPairs: filteredPairs.length,
       includeSubtrees: Boolean(includeSubtrees),
       offset: safeOffset,
       limit: safeLimit,
       hasMore: safeLimit > 0 && safeOffset + safeLimit < folders.length,
+      hasMoreSets: safeLimit > 0 && safeOffset + safeLimit < folderSetsResult.filteredSets.length,
       pairOffset: safePairOffset,
       pairLimit: safePairLimit,
       hasMorePairs: safePairLimit > 0 && safePairOffset + safePairLimit < filteredPairs.length,
     },
     folders: pagedFolders,
+    folderSets: pagedFolderSets,
     pairs: pagedPairs,
+  };
+}
+
+function getEffectiveFolderHashCount(entry) {
+  return Math.max(1, entry.seenHashes.size + Math.max(0, entry.totalFiles - entry.duplicateFiles));
+}
+
+function compareFolderKeepPriority(a, b) {
+  const rankA = a.isPreferred ? a.preferredRank : a.containsPreferred ? 100_000 : Number.POSITIVE_INFINITY;
+  const rankB = b.isPreferred ? b.preferredRank : b.containsPreferred ? 100_000 : Number.POSITIVE_INFINITY;
+  if (rankA !== rankB) {
+    return rankA - rankB;
+  }
+  if (b.uniqueFiles !== a.uniqueFiles) {
+    return b.uniqueFiles - a.uniqueFiles;
+  }
+  if (b.totalFiles !== a.totalFiles) {
+    return b.totalFiles - a.totalFiles;
+  }
+  if (a.folderPath.length !== b.folderPath.length) {
+    return a.folderPath.length - b.folderPath.length;
+  }
+  return a.folderPath < b.folderPath ? -1 : a.folderPath > b.folderPath ? 1 : 0;
+}
+
+function makeFolderSetId(kind, includeSubtrees, folderKeys) {
+  const hash = createHash('sha256');
+  hash.update(`${kind}\0${includeSubtrees ? '1' : '0'}\0`);
+  for (const key of [...folderKeys].sort()) {
+    hash.update(key);
+    hash.update('\n');
+  }
+  return `fset_${hash.digest('hex').slice(0, 16)}`;
+}
+
+function buildFolderSets({
+  folderEntries,
+  allFolderMetaByKey,
+  redundantKeySet,
+  parentSubtree,
+  includeSubtrees,
+  sortBy,
+  onlyRedundant,
+  normalizedSearch,
+}) {
+  const MAX_SET_FOLDERS = 8;
+  const keys = [...folderEntries.keys()];
+  if (keys.length === 0) {
+    return { totalFolderSets: 0, competingSetCount: 0, filteredSets: [] };
+  }
+
+  const withSepByKey = new Map();
+  if (includeSubtrees) {
+    for (const key of keys) {
+      withSepByKey.set(key, withTrailingSep(key));
+    }
+  }
+
+  const isAncestorOrDescendant = (keyA, keyB) => {
+    if (!includeSubtrees) {
+      return false;
+    }
+    return isDirInsideKey(keyA, keyB, withSepByKey.get(keyB)) || isDirInsideKey(keyB, keyA, withSepByKey.get(keyA));
+  };
+
+  const hashToFolderKeys = new Map();
+  for (const [folderKey, entry] of folderEntries.entries()) {
+    for (const sha of entry.seenHashes) {
+      let list = hashToFolderKeys.get(sha);
+      if (!list) {
+        list = [];
+        hashToFolderKeys.set(sha, list);
+      }
+      list.push(folderKey);
+    }
+  }
+
+  const edgeMap = new Map();
+  const neighborsByKey = new Map();
+  const addNeighbor = (from, to, edge) => {
+    let map = neighborsByKey.get(from);
+    if (!map) {
+      map = new Map();
+      neighborsByKey.set(from, map);
+    }
+    map.set(to, edge);
+  };
+
+  for (const [sha, folderKeys] of hashToFolderKeys.entries()) {
+    if (folderKeys.length < 2 || folderKeys.length > 20) {
+      continue;
+    }
+    for (let i = 0; i < folderKeys.length; i += 1) {
+      const kA = folderKeys[i];
+      for (let j = i + 1; j < folderKeys.length; j += 1) {
+        const kB = folderKeys[j];
+        if (isAncestorOrDescendant(kA, kB)) {
+          continue;
+        }
+        const first = kA < kB ? kA : kB;
+        const second = kA < kB ? kB : kA;
+        const pairKey = `${first}\0${second}`;
+        let edge = edgeMap.get(pairKey);
+        if (!edge) {
+          edge = { keyA: first, keyB: second, sharedHashes: 0, sharedBytes: 0 };
+          edgeMap.set(pairKey, edge);
+          addNeighbor(first, second, edge);
+          addNeighbor(second, first, edge);
+        }
+        const statA = folderEntries.get(first).hashStats.get(sha);
+        const statB = folderEntries.get(second).hashStats.get(sha);
+        const unitBytes = Math.max(Number(statA?.bytes || 0), Number(statB?.bytes || 0));
+        edge.sharedHashes += 1;
+        edge.sharedBytes += unitBytes;
+      }
+    }
+  }
+
+  const preferredKeys = keys.filter((key) => {
+    const meta = allFolderMetaByKey.get(key);
+    return Boolean(meta && (meta.isPreferred || meta.containsPreferred));
+  });
+
+  const isShadowedByPreferred = (keyA, keyB, sharedHashes) => {
+    if (preferredKeys.length === 0) {
+      return false;
+    }
+    const metaA = allFolderMetaByKey.get(keyA);
+    const metaB = allFolderMetaByKey.get(keyB);
+    if (metaA.isPreferred || metaA.containsPreferred || metaB.isPreferred || metaB.containsPreferred) {
+      return false;
+    }
+    const neighA = neighborsByKey.get(keyA);
+    const neighB = neighborsByKey.get(keyB);
+    if (!neighA || !neighB) {
+      return false;
+    }
+    for (const prefKey of preferredKeys) {
+      const edgePA = neighA.get(prefKey);
+      const edgePB = neighB.get(prefKey);
+      if (edgePA && edgePB && edgePA.sharedHashes >= sharedHashes && edgePB.sharedHashes >= sharedHashes) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const parent = new Map();
+  const membersByRoot = new Map();
+  for (const key of keys) {
+    parent.set(key, key);
+    membersByRoot.set(key, [key]);
+  }
+  const findRoot = (key) => {
+    let cur = key;
+    while (parent.get(cur) !== cur) {
+      cur = parent.get(cur);
+    }
+    let node = key;
+    while (node !== cur) {
+      const next = parent.get(node);
+      parent.set(node, cur);
+      node = next;
+    }
+    return cur;
+  };
+  const tryUnion = (keyA, keyB) => {
+    const rootA = findRoot(keyA);
+    const rootB = findRoot(keyB);
+    if (rootA === rootB) {
+      return true;
+    }
+    const membersA = membersByRoot.get(rootA);
+    const membersB = membersByRoot.get(rootB);
+    if (membersA.length + membersB.length > MAX_SET_FOLDERS) {
+      return false;
+    }
+    if (includeSubtrees) {
+      for (const mA of membersA) {
+        for (const mB of membersB) {
+          if (isAncestorOrDescendant(mA, mB)) {
+            return false;
+          }
+        }
+      }
+    }
+    parent.set(rootB, rootA);
+    membersByRoot.set(rootA, [...membersA, ...membersB]);
+    membersByRoot.delete(rootB);
+    return true;
+  };
+
+  const bidirectionalEdges = [];
+  for (const edge of edgeMap.values()) {
+    const entryA = folderEntries.get(edge.keyA);
+    const entryB = folderEntries.get(edge.keyB);
+    const effA = getEffectiveFolderHashCount(entryA);
+    const effB = getEffectiveFolderHashCount(entryB);
+    if (edge.sharedHashes / effA >= 0.5 && edge.sharedHashes / effB >= 0.5) {
+      if (!isShadowedByPreferred(edge.keyA, edge.keyB, edge.sharedHashes)) {
+        const unionSize = Math.max(1, effA + effB - edge.sharedHashes);
+        bidirectionalEdges.push({
+          ...edge,
+          jaccard: edge.sharedHashes / unionSize,
+        });
+      }
+    }
+  }
+
+  bidirectionalEdges.sort(
+    (a, b) =>
+      b.sharedBytes - a.sharedBytes ||
+      b.jaccard - a.jaccard ||
+      b.sharedHashes - a.sharedHashes ||
+      (a.keyA < b.keyA ? -1 : a.keyA > b.keyA ? 1 : a.keyB < b.keyB ? -1 : a.keyB > b.keyB ? 1 : 0),
+  );
+
+  for (const edge of bidirectionalEdges) {
+    tryUnion(edge.keyA, edge.keyB);
+  }
+
+  const unclaimedKeys = keys.filter((key) => membersByRoot.get(findRoot(key)).length === 1);
+  const unclaimedSet = new Set(unclaimedKeys);
+  const hubSubsetCounts = new Map();
+  for (const xKey of unclaimedKeys) {
+    const entryX = folderEntries.get(xKey);
+    const xDupHashes = Math.max(1, entryX.seenHashes.size);
+    const neighbors = neighborsByKey.get(xKey);
+    if (!neighbors) {
+      continue;
+    }
+    for (const [hKey, edge] of neighbors.entries()) {
+      if (!unclaimedSet.has(hKey)) {
+        continue;
+      }
+      const entryH = folderEntries.get(hKey);
+      const effH = getEffectiveFolderHashCount(entryH);
+      if (edge.sharedHashes / xDupHashes >= 0.5 && edge.sharedHashes / effH < 0.5) {
+        hubSubsetCounts.set(hKey, (hubSubsetCounts.get(hKey) ?? 0) + 1);
+      }
+    }
+  }
+  const scatteredHubKeys = new Set();
+  for (const [hKey, count] of hubSubsetCounts.entries()) {
+    if (count >= 3) {
+      scatteredHubKeys.add(hKey);
+    }
+  }
+
+  const orderedUnclaimed = [...unclaimedKeys].sort(
+    (a, b) =>
+      folderEntries.get(b).duplicateBytes - folderEntries.get(a).duplicateBytes || (a < b ? -1 : a > b ? 1 : 0),
+  );
+  for (const xKey of orderedUnclaimed) {
+    if (scatteredHubKeys.has(xKey) || membersByRoot.get(findRoot(xKey)).length > 1) {
+      continue;
+    }
+    const entryX = folderEntries.get(xKey);
+    const xDupHashes = Math.max(1, entryX.seenHashes.size);
+    const neighbors = neighborsByKey.get(xKey);
+    if (!neighbors) {
+      continue;
+    }
+    let bestCandidate = null;
+    for (const [yKey, edge] of neighbors.entries()) {
+      if (!unclaimedSet.has(yKey) || scatteredHubKeys.has(yKey)) {
+        continue;
+      }
+      if (membersByRoot.get(findRoot(yKey)).length >= MAX_SET_FOLDERS) {
+        continue;
+      }
+      if (edge.sharedHashes / xDupHashes < 0.5) {
+        continue;
+      }
+      if (isShadowedByPreferred(xKey, yKey, edge.sharedHashes)) {
+        continue;
+      }
+      const metaY = allFolderMetaByKey.get(yKey);
+      const candidate = {
+        key: yKey,
+        prefScore: metaY.isPreferred ? 2 : metaY.containsPreferred ? 1 : 0,
+        sharedBytes: edge.sharedBytes,
+        sharedHashes: edge.sharedHashes,
+        totalFiles: metaY.totalFiles,
+      };
+      if (
+        !bestCandidate ||
+        candidate.prefScore > bestCandidate.prefScore ||
+        (candidate.prefScore === bestCandidate.prefScore && candidate.sharedBytes > bestCandidate.sharedBytes) ||
+        (candidate.prefScore === bestCandidate.prefScore &&
+          candidate.sharedBytes === bestCandidate.sharedBytes &&
+          candidate.sharedHashes > bestCandidate.sharedHashes) ||
+        (candidate.prefScore === bestCandidate.prefScore &&
+          candidate.sharedBytes === bestCandidate.sharedBytes &&
+          candidate.sharedHashes === bestCandidate.sharedHashes &&
+          candidate.totalFiles > bestCandidate.totalFiles)
+      ) {
+        bestCandidate = candidate;
+      }
+    }
+    if (bestCandidate) {
+      tryUnion(xKey, bestCandidate.key);
+    }
+  }
+
+  const competingRootByKey = new Map();
+  for (const [rootKey, memberKeys] of membersByRoot.entries()) {
+    if (memberKeys.length >= 2) {
+      for (const mk of memberKeys) {
+        competingRootByKey.set(mk, rootKey);
+      }
+    }
+  }
+
+  const suppressedRoots = new Set();
+  if (includeSubtrees) {
+    for (const [rootKey, memberKeys] of membersByRoot.entries()) {
+      if (memberKeys.length < 2) {
+        continue;
+      }
+      let commonParentRoot = null;
+      let allSubsumed = true;
+      for (const mk of memberKeys) {
+        let cursor = parentSubtree.get(mk);
+        let foundParentRoot = null;
+        while (cursor) {
+          if (redundantKeySet.has(cursor) && competingRootByKey.has(cursor)) {
+            const pRoot = competingRootByKey.get(cursor);
+            if (pRoot !== rootKey) {
+              foundParentRoot = pRoot;
+              break;
+            }
+          }
+          cursor = parentSubtree.get(cursor);
+        }
+        if (!foundParentRoot) {
+          allSubsumed = false;
+          break;
+        }
+        if (commonParentRoot === null) {
+          commonParentRoot = foundParentRoot;
+        } else if (commonParentRoot !== foundParentRoot) {
+          allSubsumed = false;
+          break;
+        }
+      }
+      if (allSubsumed && commonParentRoot !== null) {
+        suppressedRoots.add(rootKey);
+      }
+    }
+  }
+
+  const allSets = [];
+  let competingSetCount = 0;
+
+  for (const [rootKey, memberKeys] of membersByRoot.entries()) {
+    if (suppressedRoots.has(rootKey)) {
+      continue;
+    }
+
+    if (memberKeys.length >= 2) {
+      competingSetCount += 1;
+      const hashPresenceCount = new Map();
+      for (const mk of memberKeys) {
+        const entry = folderEntries.get(mk);
+        for (const sha of entry.seenHashes) {
+          hashPresenceCount.set(sha, (hashPresenceCount.get(sha) ?? 0) + 1);
+        }
+      }
+      let sharedUniqueHashes = 0;
+      for (const count of hashPresenceCount.values()) {
+        if (count >= 2) {
+          sharedUniqueHashes += 1;
+        }
+      }
+
+      const memberItems = memberKeys
+        .map((mk) => {
+          const entry = folderEntries.get(mk);
+          const meta = allFolderMetaByKey.get(mk);
+          let sharedInSetFiles = 0;
+          let sharedInSetBytes = 0;
+          for (const [sha, stat] of entry.hashStats.entries()) {
+            if ((hashPresenceCount.get(sha) ?? 0) >= 2) {
+              sharedInSetFiles += stat.count;
+              sharedInSetBytes += stat.bytes;
+            }
+          }
+          return {
+            ...meta,
+            sharedInSetFiles,
+            sharedInSetBytes,
+          };
+        })
+        .sort(compareFolderKeepPriority);
+
+      const defaultKeepFolders = [];
+      const defaultDeleteFolders = [];
+      for (let i = 0; i < memberItems.length; i += 1) {
+        const item = memberItems[i];
+        if (i === 0 || item.isPreferred || item.containsPreferred) {
+          defaultKeepFolders.push(item.folderPath);
+        } else {
+          defaultDeleteFolders.push(item.folderPath);
+        }
+      }
+
+      const keepKeySet = new Set(defaultKeepFolders.map((fp) => normalizeComparePath(fp)));
+      const keptHashes = new Set();
+      for (const mk of memberKeys) {
+        if (keepKeySet.has(mk)) {
+          for (const sha of folderEntries.get(mk).seenHashes) {
+            keptHashes.add(sha);
+          }
+        }
+      }
+
+      let reclaimableFiles = 0;
+      let reclaimableBytes = 0;
+      for (const item of memberItems) {
+        if (!keepKeySet.has(normalizeComparePath(item.folderPath))) {
+          const entry = folderEntries.get(normalizeComparePath(item.folderPath));
+          for (const [sha, stat] of entry.hashStats.entries()) {
+            if (keptHashes.has(sha)) {
+              reclaimableFiles += stat.count;
+              reclaimableBytes += stat.bytes;
+            }
+          }
+        }
+      }
+      if (defaultDeleteFolders.length === 0) {
+        for (let i = 1; i < memberItems.length; i += 1) {
+          if (memberItems[i].sharedInSetBytes > reclaimableBytes) {
+            reclaimableBytes = memberItems[i].sharedInSetBytes;
+            reclaimableFiles = memberItems[i].sharedInSetFiles;
+          }
+        }
+      }
+
+      const sampleFiles = [];
+      const seenSamplePaths = new Set();
+      for (const item of memberItems) {
+        for (const sample of item.sampleFiles) {
+          if (sampleFiles.length >= 4) {
+            break;
+          }
+          if (!seenSamplePaths.has(sample.path)) {
+            seenSamplePaths.add(sample.path);
+            sampleFiles.push(sample);
+          }
+        }
+        if (sampleFiles.length >= 4) {
+          break;
+        }
+      }
+
+      allSets.push({
+        setId: makeFolderSetId('competing', includeSubtrees, memberKeys),
+        kind: 'competing',
+        includeSubtrees,
+        sharedUniqueHashes,
+        reclaimableFiles,
+        reclaimableBytes,
+        hasFullyRedundant: memberItems.some((item) => item.isFullyRedundant),
+        maxDuplicatePercent: Math.max(...memberItems.map((item) => item.duplicatePercent)),
+        folders: memberItems,
+        defaultKeepFolders,
+        defaultDeleteFolders,
+        counterpartFolders: [],
+        counterpartFolderCount: 0,
+        sampleFiles,
+      });
+    } else {
+      const onlyKey = memberKeys[0];
+      const entry = folderEntries.get(onlyKey);
+      const meta = allFolderMetaByKey.get(onlyKey);
+      const defaultIsKeep = Boolean(meta.isPreferred || meta.containsPreferred || scatteredHubKeys.has(onlyKey));
+      const item = {
+        ...meta,
+        sharedInSetFiles: meta.duplicateFiles,
+        sharedInSetBytes: meta.duplicateBytes,
+      };
+      allSets.push({
+        setId: makeFolderSetId('redundant-folder', includeSubtrees, [onlyKey]),
+        kind: 'redundant-folder',
+        includeSubtrees,
+        sharedUniqueHashes: entry.seenHashes.size,
+        reclaimableFiles: meta.duplicateFiles,
+        reclaimableBytes: meta.duplicateBytes,
+        hasFullyRedundant: meta.isFullyRedundant,
+        maxDuplicatePercent: meta.duplicatePercent,
+        folders: [item],
+        defaultKeepFolders: defaultIsKeep ? [meta.folderPath] : [],
+        defaultDeleteFolders: defaultIsKeep ? [] : [meta.folderPath],
+        counterpartFolders: meta.topCounterpartFolders,
+        counterpartFolderCount: entry.counterparts.size,
+        sampleFiles: meta.sampleFiles,
+      });
+    }
+  }
+
+  const filteredSets = allSets.filter((set) => {
+    if (onlyRedundant && !set.hasFullyRedundant) {
+      return false;
+    }
+    if (normalizedSearch) {
+      const inMembers = set.folders.some((f) => f.folderPath.toLowerCase().includes(normalizedSearch));
+      const inCounterparts = set.counterpartFolders.some((c) => c.folderPath.toLowerCase().includes(normalizedSearch));
+      if (!inMembers && !inCounterparts) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  filteredSets.sort((a, b) => {
+    if (sortBy === 'size') {
+      return (
+        b.reclaimableBytes - a.reclaimableBytes ||
+        b.reclaimableFiles - a.reclaimableFiles ||
+        (a.setId < b.setId ? -1 : a.setId > b.setId ? 1 : 0)
+      );
+    }
+    if (sortBy === 'percent') {
+      return (
+        b.maxDuplicatePercent - a.maxDuplicatePercent ||
+        b.reclaimableBytes - a.reclaimableBytes ||
+        b.reclaimableFiles - a.reclaimableFiles ||
+        (a.setId < b.setId ? -1 : a.setId > b.setId ? 1 : 0)
+      );
+    }
+    if (sortBy === 'count') {
+      return (
+        b.reclaimableFiles - a.reclaimableFiles ||
+        b.reclaimableBytes - a.reclaimableBytes ||
+        (a.setId < b.setId ? -1 : a.setId > b.setId ? 1 : 0)
+      );
+    }
+    return (
+      Number(b.hasFullyRedundant) - Number(a.hasFullyRedundant) ||
+      Number(b.defaultDeleteFolders.length > 0) - Number(a.defaultDeleteFolders.length > 0) ||
+      Number(b.kind === 'competing') - Number(a.kind === 'competing') ||
+      b.reclaimableBytes - a.reclaimableBytes ||
+      b.reclaimableFiles - a.reclaimableFiles ||
+      (a.setId < b.setId ? -1 : a.setId > b.setId ? 1 : 0)
+    );
+  });
+
+  return {
+    totalFolderSets: allSets.length,
+    competingSetCount,
+    filteredSets,
   };
 }
 
@@ -907,6 +1516,177 @@ export function planBulkDuplicateSoftDelete(db, preferredFolders = [], request =
       }
     }
     summaryLabel = `Keep "${rawKeep}", soft-delete overlapping copies in "${rawDelete}"`;
+  } else if (mode === 'folder-sets') {
+    const rawSelections = Array.isArray(request.selections) ? request.selections : [];
+    if (rawSelections.length === 0) {
+      throw createPlanError(400, 'selections must be a non-empty array for folder-sets bulk soft-delete');
+    }
+    if (rawSelections.length > 500) {
+      throw createPlanError(400, 'selections cannot exceed 500 folder sets in a single request');
+    }
+
+    const parsedSelections = [];
+    const globalKeepTargets = [];
+    const globalDeleteTargets = [];
+
+    for (const rawSel of rawSelections) {
+      if (!rawSel || typeof rawSel !== 'object' || Array.isArray(rawSel)) {
+        throw createPlanError(400, 'Each folder-set selection must be an object');
+      }
+      const includeSubtrees = Boolean(rawSel.includeSubtrees);
+      const rawDelete = Array.isArray(rawSel.deleteFolders)
+        ? rawSel.deleteFolders.map((p) => (typeof p === 'string' ? p.trim() : '')).filter(Boolean)
+        : [];
+      const rawKeep = Array.isArray(rawSel.keepFolders)
+        ? rawSel.keepFolders.map((p) => (typeof p === 'string' ? p.trim() : '')).filter(Boolean)
+        : [];
+
+      if (rawDelete.length === 0) {
+        throw createPlanError(400, 'Each folder-set selection must specify at least one folder in deleteFolders');
+      }
+      if (rawDelete.length > 100 || rawKeep.length > 100) {
+        throw createPlanError(400, 'A folder-set selection cannot exceed 100 keep or 100 delete folders');
+      }
+
+      const deleteTargets = [];
+      const seenDel = new Set();
+      for (const folderPath of rawDelete) {
+        const key = normalizeComparePath(folderPath);
+        if (!seenDel.has(key)) {
+          seenDel.add(key);
+          const target = { folderPath, key, withSep: withTrailingSep(key), includeSubtrees };
+          deleteTargets.push(target);
+          globalDeleteTargets.push(target);
+        }
+      }
+
+      const keepTargets = [];
+      const seenKeep = new Set();
+      for (const folderPath of rawKeep) {
+        const key = normalizeComparePath(folderPath);
+        if (!seenKeep.has(key)) {
+          seenKeep.add(key);
+          const target = { folderPath, key, withSep: withTrailingSep(key), includeSubtrees };
+          keepTargets.push(target);
+          globalKeepTargets.push(target);
+        }
+      }
+
+      parsedSelections.push({
+        includeSubtrees,
+        keepTargets,
+        deleteTargets,
+        keepKeySet: new Set(keepTargets.map((t) => t.key)),
+        deleteKeySet: new Set(deleteTargets.map((t) => t.key)),
+      });
+    }
+
+    const deleteKeys = new Set(globalDeleteTargets.map((t) => t.key));
+    const deleteSubtreeKeys = new Set(globalDeleteTargets.filter((t) => t.includeSubtrees).map((t) => t.key));
+    const keepSubtreeKeys = new Set(globalKeepTargets.filter((t) => t.includeSubtrees).map((t) => t.key));
+    const hasOverlap =
+      globalKeepTargets.some((k) => deleteKeys.has(k.key) || keyOrAncestorInSet(k.key, deleteSubtreeKeys)) ||
+      globalDeleteTargets.some((d) => keyOrAncestorInSet(d.key, keepSubtreeKeys));
+    if (hasOverlap) {
+      for (const keepTarget of globalKeepTargets) {
+        for (const delTarget of globalDeleteTargets) {
+          const overlaps =
+            keepTarget.key === delTarget.key ||
+            (delTarget.includeSubtrees && isDirInsideKey(keepTarget.key, delTarget.key, delTarget.withSep)) ||
+            (keepTarget.includeSubtrees && isDirInsideKey(delTarget.key, keepTarget.key, keepTarget.withSep));
+          if (overlaps) {
+            throw createPlanError(
+              400,
+              `keepFolders and deleteFolders must not overlap in folder-sets bulk soft-delete: keep "${keepTarget.folderPath}" conflicts with delete "${delTarget.folderPath}"`,
+            );
+          }
+        }
+      }
+    }
+
+    const exactDeleteKeys = new Set(
+      parsedSelections.filter((s) => !s.includeSubtrees).flatMap((s) => s.deleteTargets.map((t) => t.key)),
+    );
+    const isDeletedBySomeSelection = (dirKey) =>
+      exactDeleteKeys.has(dirKey) || keyOrAncestorInSet(dirKey, deleteSubtreeKeys);
+
+    const files = db.getFilesForFolderAnalysis('source');
+    const filesByDirKey = new Map();
+    for (const file of files) {
+      const dirKey = getDirKey(file);
+      let list = filesByDirKey.get(dirKey);
+      if (!list) {
+        list = [];
+        filesByDirKey.set(dirKey, list);
+      }
+      list.push(file);
+    }
+
+    for (const sel of parsedSelections) {
+      const keptHashes = new Set();
+      const deleteDirFiles = [];
+      const hasExplicitKeep = sel.keepTargets.length > 0;
+
+      if (!sel.includeSubtrees && hasExplicitKeep) {
+        for (const target of sel.keepTargets) {
+          const dirFiles = filesByDirKey.get(target.key);
+          if (dirFiles) {
+            for (const file of dirFiles) {
+              keptHashes.add(file.sha256);
+            }
+          }
+        }
+        for (const target of sel.deleteTargets) {
+          const dirFiles = filesByDirKey.get(target.key);
+          if (dirFiles) {
+            for (const file of dirFiles) {
+              deleteDirFiles.push(file);
+            }
+          }
+        }
+      } else {
+        for (const [dirKey, dirFiles] of filesByDirKey.entries()) {
+          const inDelete = sel.includeSubtrees ? keyOrAncestorInSet(dirKey, sel.deleteKeySet) : sel.deleteKeySet.has(dirKey);
+          if (inDelete) {
+            for (const file of dirFiles) {
+              deleteDirFiles.push(file);
+            }
+          } else if (
+            (!hasExplicitKeep ||
+              (sel.includeSubtrees ? keyOrAncestorInSet(dirKey, sel.keepKeySet) : sel.keepKeySet.has(dirKey))) &&
+            !isDeletedBySomeSelection(dirKey)
+          ) {
+            for (const file of dirFiles) {
+              keptHashes.add(file.sha256);
+            }
+          }
+        }
+      }
+
+      for (const file of deleteDirFiles) {
+        if (keptHashes.has(file.sha256)) {
+          candidateFiles.push(file);
+        }
+      }
+    }
+
+    if (parsedSelections.length === 1) {
+      const only = parsedSelections[0];
+      if (only.keepTargets.length === 1 && only.deleteTargets.length === 1) {
+        summaryLabel = `Keep "${only.keepTargets[0].folderPath}", soft-delete duplicates in "${only.deleteTargets[0].folderPath}"`;
+      } else if (only.keepTargets.length > 0) {
+        summaryLabel = `Keep ${only.keepTargets.length} folder(s), soft-delete duplicates in ${only.deleteTargets.length} folder(s)`;
+      } else if (only.deleteTargets.length === 1) {
+        summaryLabel = only.includeSubtrees
+          ? `Duplicates inside folder tree "${only.deleteTargets[0].folderPath}" (copies exist outside)`
+          : `Duplicates inside folder "${only.deleteTargets[0].folderPath}" (copies exist elsewhere)`;
+      } else {
+        summaryLabel = `Duplicates inside ${only.deleteTargets.length} folders (copies exist elsewhere)`;
+      }
+    } else {
+      const uniqueDelCount = new Set(globalDeleteTargets.map((t) => t.key)).size;
+      summaryLabel = `Apply ${parsedSelections.length} duplicate folder set choices (${uniqueDelCount} target folder(s))`;
+    }
   } else if (mode === 'all-matching') {
     const search = String(request.search || '').trim().toLowerCase();
     const mediaType = typeof request.mediaType === 'string' ? request.mediaType : 'all';
@@ -1016,7 +1796,7 @@ export function planBulkDuplicateSoftDelete(db, preferredFolders = [], request =
       summaryLabel = 'Suggested extra copies across all matching duplicate groups (keeping best copy per group)';
     }
   } else {
-    throw createPlanError(400, "mode must be 'folder', 'folder-pair', or 'all-matching'");
+    throw createPlanError(400, "mode must be 'folder', 'folder-pair', 'folder-sets', or 'all-matching'");
   }
 
   const touchedHashes = [...new Set(candidateFiles.map((f) => f.sha256))];

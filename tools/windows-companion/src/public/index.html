@@ -266,9 +266,19 @@
             </div>
 
             <div id="folders-summary-bar" class="summary-strip" role="status" aria-live="polite"></div>
+            <div id="folders-batch-bar" class="folders-batch-bar card hidden">
+              <div id="folders-batch-summary" class="muted" aria-live="polite">
+                Pick Keep or Delete on each card, then apply one card at a time or queue multiple cards together.
+              </div>
+              <div class="folders-batch-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-folders-queue-recommended">Queue Recommended</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-folders-clear-queue" disabled>Clear Queue</button>
+                <button type="button" class="btn btn-danger btn-sm" id="btn-folders-apply-batch" disabled>Apply Queued Batch (0)</button>
+              </div>
+            </div>
             <div id="folders-list" class="groups-stack"></div>
             <div id="folders-pagination" class="pagination-bar hidden">
-              <button type="button" class="btn btn-secondary" id="btn-folders-load-more">Load More Folders</button>
+              <button type="button" class="btn btn-secondary" id="btn-folders-load-more">Load More Folder Sets</button>
             </div>
           </div>
 

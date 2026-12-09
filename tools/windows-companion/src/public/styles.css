@@ -586,26 +586,194 @@ button.folder-sample-thumb {
   object-fit: cover;
 }
 
+.folders-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding: 10px 14px;
+}
+
+.folders-batch-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.folder-dup-card.is-queued {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.folder-set-header-left {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.folder-set-header-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.folder-set-queue-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.folder-choice-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.folder-choice-row {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.folder-choice-row.is-keep {
+  border-left-color: var(--success);
+  background: rgba(34, 197, 94, 0.08);
+}
+
+.folder-choice-row.is-delete {
+  border-left-color: var(--danger);
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.folder-choice-info {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.folder-choice-toggle {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  flex-shrink: 0;
+  background: var(--surface);
+}
+
+.btn-folder-choice,
+.btn-pair-choice {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-folder-choice + .btn-folder-choice,
+.btn-pair-choice + .btn-pair-choice {
+  border-left: 1px solid var(--border);
+}
+
+.btn-folder-choice:hover:not(:disabled),
+.btn-pair-choice:hover:not(:disabled) {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.btn-folder-choice[data-choice='keep'][aria-pressed='true'],
+.btn-pair-choice[data-choice='keep'][aria-pressed='true'] {
+  background: var(--success);
+  color: #052e16;
+}
+
+.btn-folder-choice[data-choice='delete'][aria-pressed='true'],
+.btn-pair-choice[data-choice='delete'][aria-pressed='true'] {
+  background: var(--danger);
+  color: #ffffff;
+}
+
+.btn-folder-choice:disabled,
+.btn-pair-choice:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.folder-kept-refs {
+  background: rgba(34, 197, 94, 0.06);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--success);
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  word-break: break-word;
+}
+
+.folder-kept-refs-title {
+  color: var(--text);
+  font-weight: 600;
+}
+
 .folder-pair-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
   gap: 12px;
 }
 
 .folder-pair-side {
   background: var(--bg);
   border: 1px solid var(--border);
+  border-left: 4px solid var(--border);
   border-radius: 8px;
   padding: 10px 12px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
+}
+
+.folder-pair-side.is-keep {
+  border-left-color: var(--success);
+  background: rgba(34, 197, 94, 0.08);
+}
+
+.folder-pair-side.is-delete {
+  border-left-color: var(--danger);
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.folder-pair-side-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .folder-pair-actions {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
 }
 
 .groups-stack {
