@@ -10,7 +10,7 @@ import {
 } from './fs-utils.mjs';
 import { BACKUP_QUARANTINE_DIR_NAME, classifyMediaType, getExtension, isBrowserPreviewable } from './media.mjs';
 import { checkRootAvailability, hashFileSha256 } from './scanner.mjs';
-import { safeMoveFile } from './soft-delete.mjs';
+import { pruneEmptyFolders, safeMoveFile } from './soft-delete.mjs';
 
 export { BACKUP_QUARANTINE_DIR_NAME };
 
@@ -1054,6 +1054,25 @@ export async function mirrorDeleteOnBackup({
     emitProgress(resolved);
   }
 
+  const removedFolders = await pruneEmptyFolders(
+    deleted.map((entry) => path.dirname(entry.originalPath)),
+    allowedRoots,
+    { excludedRoots, realAllowedRoots, realExcludedRoots },
+  );
+  if (auditLogger && removedFolders.length > 0) {
+    for (const folderPath of removedFolders) {
+      await auditLogger.record({
+        action: 'prune_empty_folder',
+        status: 'success',
+        sourcePath: folderPath,
+        batchId: activeBatchId,
+        mode: 'quarantine',
+        reason: 'backup-mirror-delete',
+        metadata: { scope: 'backup' },
+      });
+    }
+  }
+
   return {
     batchId: activeBatchId,
     mode: 'quarantine',
@@ -1061,6 +1080,7 @@ export async function mirrorDeleteOnBackup({
     deleted,
     errors,
     cancelled,
+    removedFolders,
   };
 }
 

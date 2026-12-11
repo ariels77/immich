@@ -428,6 +428,16 @@ test('Stage 2 backup mirror engine classifies exact, manual-review, protected, a
     assert.equal(execResult.deleted.length, 3);
     assert.equal(execResult.errors.length, 0);
     assert.equal(progressEvents.length, 3);
+    assert.deepEqual(
+      [...execResult.removedFolders].sort(),
+      [path.dirname(relocBakB), path.dirname(noSrcBakB)].sort(),
+    );
+    assert.equal(await pathExists(path.dirname(relocBakB)), false);
+    assert.equal(await pathExists(path.dirname(noSrcBakB)), false);
+    assert.equal(await pathExists(path.dirname(exactDupBak)), true);
+    assert.equal(await pathExists(backupRoot), true);
+    assert.equal(await pathExists(path.join(backupRoot, BACKUP_QUARANTINE_DIR_NAME)), true);
+    assert.ok(db.listAuditLogs({ action: 'prune_empty_folder' }).totalCount >= 2);
 
     assert.equal(await pathExists(exactDupBak), false);
     assert.equal(await pathExists(exactKeepBak), true);
@@ -450,6 +460,13 @@ test('Stage 2 backup mirror engine classifies exact, manual-review, protected, a
       indexedBackupPaths.some((p) => p.includes(BACKUP_QUARANTINE_DIR_NAME)),
       false,
     );
+
+    const noSrcDeletedEntry = execResult.deleted.find((d) => d.originalPath === noSrcBakB);
+    const restoredNoSrc = await restoreSoftDeleteEntry({ db, id: noSrcDeletedEntry.id, auditLogger });
+    assert.equal(restoredNoSrc.scope, 'backup');
+    assert.equal(await pathExists(path.dirname(noSrcBakB)), true);
+    assert.equal(await pathExists(noSrcBakB), true);
+    assert.equal(await readFile(noSrcBakB, 'utf8'), 'no-source-copy-bytes-444');
 
     const exactDeletedEntry = execResult.deleted.find((d) => d.originalPath === exactDupBak);
     const restoredBak = await restoreSoftDeleteEntry({ db, id: exactDeletedEntry.id, auditLogger });

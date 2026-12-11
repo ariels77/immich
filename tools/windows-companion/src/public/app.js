@@ -1468,7 +1468,10 @@ function showBulkDeleteCompletionToast(job) {
     return;
   }
   const count = Number(result.deletedCount || 0);
+  const removedFolderCount = Number(result.removedFolderCount || 0);
   const errCount = Number(result.errorCount || 0);
+  const folderNote =
+    removedFolderCount > 0 ? ` and removed ${removedFolderCount.toLocaleString()} empty folder(s)` : '';
   const cancelNote = result.cancelled ? ' (cancelled early)' : '';
   const errDetails = errCount > 0 ? formatErrorDetails(result.errors) : '';
   const immichNote = result.immichScanTriggered
@@ -1480,14 +1483,14 @@ function showBulkDeleteCompletionToast(job) {
   if (isBackupScope) {
     msg =
       errCount > 0
-        ? `Quarantined ${count.toLocaleString()} file(s) on external backup drive (.immich-companion-quarantine), ${errCount.toLocaleString()} error(s)${cancelNote}${errDetails}`
-        : `Quarantined ${count.toLocaleString()} file(s) on external backup drive (.immich-companion-quarantine)${cancelNote}.`;
+        ? `Quarantined ${count.toLocaleString()} file(s) on external backup drive (.immich-companion-quarantine)${folderNote}, ${errCount.toLocaleString()} error(s)${cancelNote}${errDetails}`
+        : `Quarantined ${count.toLocaleString()} file(s) on external backup drive (.immich-companion-quarantine)${folderNote}${cancelNote}.`;
   } else {
     const targetLabel = result.mode === 'recycle-bin' ? 'Recycle Bin' : 'Quarantine';
     msg =
       errCount > 0
-        ? `Bulk soft-deleted ${count.toLocaleString()} file(s), ${errCount.toLocaleString()} error(s)${cancelNote}${immichNote}${errDetails}`
-        : `Bulk soft-deleted ${count.toLocaleString()} file(s) to ${targetLabel}${cancelNote}${immichNote}.`;
+        ? `Bulk soft-deleted ${count.toLocaleString()} file(s)${folderNote}, ${errCount.toLocaleString()} error(s)${cancelNote}${immichNote}${errDetails}`
+        : `Bulk soft-deleted ${count.toLocaleString()} file(s) to ${targetLabel}${folderNote}${cancelNote}${immichNote}.`;
   }
 
   if (result.mode === 'quarantine' && count > 0 && result.batchId) {
@@ -2524,7 +2527,7 @@ function renderDuplicateFolderCardHtml(set) {
           </div>
           <div class="folder-choice-toggle" role="group" aria-label="Choose keep or delete for ${escapeHtml(shortName)}">
             <button type="button" class="btn-folder-choice" data-set-id="${escapeHtml(set.setId)}" data-folder-path="${escapeHtml(folder.folderPath)}" data-choice="keep" aria-pressed="${!isDelete ? 'true' : 'false'}" ${busy ? 'disabled' : ''}>Keep</button>
-            <button type="button" class="btn-folder-choice" title="Only duplicate files move to quarantine. Unique files and the folder itself stay." data-set-id="${escapeHtml(set.setId)}" data-folder-path="${escapeHtml(folder.folderPath)}" data-choice="delete" aria-pressed="${isDelete ? 'true' : 'false'}" ${busy ? 'disabled' : ''}>Delete</button>
+            <button type="button" class="btn-folder-choice" title="Only duplicate files are soft-deleted. Unique files stay; folders left empty are removed." data-set-id="${escapeHtml(set.setId)}" data-folder-path="${escapeHtml(folder.folderPath)}" data-choice="delete" aria-pressed="${isDelete ? 'true' : 'false'}" ${busy ? 'disabled' : ''}>Delete</button>
           </div>
         </div>
       `;
@@ -3546,6 +3549,9 @@ async function performSoftDelete(paths, reason) {
   });
 
   const count = result.deleted.length;
+  const removedFolderCount = Number(result.removedFolderCount ?? (result.removedFolders || []).length);
+  const folderNote =
+    removedFolderCount > 0 ? ` and removed ${removedFolderCount.toLocaleString()} empty folder(s)` : '';
   const errCount = result.errors.length;
   const immichNote = result.immichScanTriggered
     ? ' & triggered Immich scan'
@@ -3554,8 +3560,8 @@ async function performSoftDelete(paths, reason) {
       : '';
   const msg =
     errCount > 0
-      ? `Soft-deleted ${count} file(s), ${errCount} error(s)${immichNote}${formatErrorDetails(result.errors)}`
-      : `Soft-deleted ${count} file(s) to ${result.mode === 'recycle-bin' ? 'Recycle Bin' : 'Quarantine'}${immichNote}.`;
+      ? `Soft-deleted ${count} file(s)${folderNote}, ${errCount} error(s)${immichNote}${formatErrorDetails(result.errors)}`
+      : `Soft-deleted ${count} file(s) to ${result.mode === 'recycle-bin' ? 'Recycle Bin' : 'Quarantine'}${folderNote}${immichNote}.`;
 
   if (result.mode === 'quarantine' && count > 0) {
     showToast(msg, 'Undo Batch', async () => {

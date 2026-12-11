@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFile, lstat, mkdir, rename, unlink } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, realpath, rename, rmdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { isPathInside } from './config.mjs';
+import { isPathInside, normalizeComparePath } from './config.mjs';
 import {
   pathExists,
   resolveCollisionFreePath,
@@ -125,6 +125,100 @@ async function resolveCurrentSha256(db, resolvedPath, info, signal = null) {
     return indexed.sha256;
   }
   return hashFileSha256(resolvedPath, signal);
+}
+
+export async function pruneEmptyFolders(
+  startDirs,
+  roots,
+  { excludedRoots = [], realAllowedRoots = null, realExcludedRoots = null } = {},
+) {
+  const validRoots = (roots || []).filter(Boolean).map((root) => path.resolve(root));
+  if (validRoots.length === 0 || !Array.isArray(startDirs) || startDirs.length === 0) {
+    return [];
+  }
+  const validExcluded = (excludedRoots || []).filter(Boolean).map((root) => path.resolve(root));
+  const rootKeySet = new Set(validRoots.map((root) => normalizeComparePath(root)));
+  const realAllowed =
+    Array.isArray(realAllowedRoots) && realAllowedRoots.length === validRoots.length
+      ? realAllowedRoots
+      : await resolveRealRoots(validRoots);
+  const realRootKeySet = new Set(realAllowed.map((root) => normalizeComparePath(root)));
+  const realExcluded =
+    Array.isArray(realExcludedRoots) && realExcludedRoots.length === validExcluded.length
+      ? realExcludedRoots
+      : await resolveRealRoots(validExcluded);
+
+  const uniqueCandidates = new Map();
+  for (const dir of startDirs) {
+    if (typeof dir !== 'string' || !dir.trim()) {
+      continue;
+    }
+    const resolved = path.resolve(dir);
+    uniqueCandidates.set(normalizeComparePath(resolved), resolved);
+  }
+  const sortedCandidates = [...uniqueCandidates.values()].sort(
+    (a, b) => b.split(path.sep).length - a.split(path.sep).length || b.length - a.length,
+  );
+
+  const removed = [];
+  const removedKeys = new Set();
+  for (const startDir of sortedCandidates) {
+    let current = startDir;
+    for (let depth = 0; depth < 128; depth += 1) {
+      const currentKey = normalizeComparePath(current);
+      if (rootKeySet.has(currentKey) || removedKeys.has(currentKey)) {
+        break;
+      }
+      if (!validRoots.some((root) => isPathInside(current, root))) {
+        break;
+      }
+      if (validExcluded.some((root) => isPathInside(current, root))) {
+        break;
+      }
+
+      let info;
+      try {
+        info = await lstat(current);
+      } catch {
+        break;
+      }
+      if (info.isSymbolicLink() || !info.isDirectory()) {
+        break;
+      }
+
+      let realCurrent;
+      try {
+        realCurrent = await realpath(current);
+      } catch {
+        break;
+      }
+      const realCurrentKey = normalizeComparePath(realCurrent);
+      if (realRootKeySet.has(realCurrentKey)) {
+        break;
+      }
+      if (!realAllowed.some((root) => isPathInside(realCurrent, root))) {
+        break;
+      }
+      if (realExcluded.some((root) => isPathInside(realCurrent, root))) {
+        break;
+      }
+
+      try {
+        await rmdir(realCurrent);
+      } catch {
+        break;
+      }
+      removedKeys.add(currentKey);
+      removed.push(current);
+
+      const parent = path.dirname(current);
+      if (parent === current) {
+        break;
+      }
+      current = parent;
+    }
+  }
+  return removed;
 }
 
 export async function softDeleteFiles({
@@ -340,7 +434,26 @@ export async function softDeleteFiles({
     emitProgress(resolved);
   }
 
-  return { batchId, mode: selectedMode, deleted, errors, cancelled };
+  const removedFolders = await pruneEmptyFolders(
+    deleted.map((entry) => path.dirname(entry.originalPath)),
+    allowedRoots,
+    { excludedRoots, realAllowedRoots, realExcludedRoots },
+  );
+  if (auditLogger && removedFolders.length > 0) {
+    for (const folderPath of removedFolders) {
+      await auditLogger.record({
+        action: 'prune_empty_folder',
+        status: 'success',
+        sourcePath: folderPath,
+        batchId,
+        mode: selectedMode,
+        reason,
+        metadata: { scope: 'source' },
+      });
+    }
+  }
+
+  return { batchId, mode: selectedMode, deleted, errors, cancelled, removedFolders };
 }
 
 async function assertBackupQuarantineAccessible(quarantinePath, backupFolders = [], verb = 'accessing') {

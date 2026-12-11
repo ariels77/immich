@@ -1878,6 +1878,7 @@ test('Stage 1 API covers /api/duplicates/folders, /api/duplicates/bulk-plan, /ap
     ).json();
     assert.equal(execSets.started, true);
     assert.equal(execSets.deletedCount, 2);
+    assert.equal(execSets.removedFolderCount, 1);
   } finally {
     await app.close();
     await rm(tempRoot, { recursive: true, force: true });
@@ -2205,6 +2206,8 @@ test('Stage 2 API covers mirror-plan, mirror-delete, mirror-dismiss, 409 locks, 
       body: JSON.stringify({ paths: [exactDupPc, relocDupPc, absentDupPc], reason: 'duplicate' }),
     });
     assert.equal(pcSoftDelRes.status, 200);
+    const pcSoftDelData = await pcSoftDelRes.json();
+    assert.equal(pcSoftDelData.removedFolderCount, 1);
     assert.equal(immichScanCalls, 1);
 
     const badges = await (await fetch(`${base}/api/badges`)).json();
@@ -2286,12 +2289,15 @@ test('Stage 2 API covers mirror-plan, mirror-delete, mirror-dismiss, 409 locks, 
     assert.equal(execData.started, true);
     assert.equal(execData.scope, 'backup');
     assert.equal(execData.deletedCount, 2);
+    assert.ok(execData.removedFolderCount >= 1);
     assert.equal(execData.immichScanTriggered, false);
     assert.equal(immichScanCalls, 1);
 
     const auditFiltered = await (await fetch(`${base}/api/audit-logs?action=backup_mirror_delete`)).json();
     assert.equal(auditFiltered.totalCount, 2);
     assert.equal(auditFiltered.summary.backupMirrorDeleteCount, 2);
+    const pruneAuditRes = await (await fetch(`${base}/api/audit-logs?action=prune_empty_folder`)).json();
+    assert.ok(pruneAuditRes.totalCount >= 2);
 
     const quarantine = await (await fetch(`${base}/api/quarantine`)).json();
     const backupEntries = quarantine.entries.filter((e) => e.scope === 'backup');
@@ -2383,6 +2389,8 @@ test('Stage 2 API covers mirror-plan, mirror-delete, mirror-dismiss, 409 locks, 
     const qStillHasBak = await (await fetch(`${base}/api/quarantine`)).json();
     assert.ok(qStillHasBak.entries.some((e) => e.id === bakEntry.id));
 
+    await mkdir(path.join(pcRoot, 'Dup'), { recursive: true });
+    await mkdir(path.join(backupRoot, 'Dup'), { recursive: true });
     const bulkCount = 200;
     const bulkPcPaths = [];
     const copyPaths = [];

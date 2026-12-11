@@ -11,6 +11,7 @@ import { scanScope } from '../src/scanner.mjs';
 import {
   buildQuarantineRelativePath,
   purgeSoftDeleteEntry,
+  pruneEmptyFolders,
   restoreSoftDeleteEntry,
   safeMoveFile,
   sendToWindowsRecycleBin,
@@ -578,3 +579,167 @@ test('softDeleteFiles supports custom batchId, pre-aborted and mid-batch AbortSi
   }
 });
 
+test('softDeleteFiles prunes folders left empty, logs audit entries, preserves roots/clutter/symlinks, handles partial/cancelled batches, and restore recreates folders', async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'immich-companion-prune-'));
+  const sourceDir = path.join(tempRoot, 'Pictures');
+  const quarantineDir = path.join(tempRoot, 'quarantine');
+  const emptiedLeaf = path.join(sourceDir, 'Trip', '2023', 'Raw');
+  const emptiedMid = path.join(sourceDir, 'Trip', '2023');
+  const siblingWithFile = path.join(sourceDir, 'Trip', 'Keepers');
+  const lonelyRootChild = path.join(sourceDir, 'OnlyOne');
+  const clutterDir = path.join(sourceDir, 'ClutterFolder');
+  await mkdir(emptiedLeaf, { recursive: true });
+  await mkdir(siblingWithFile, { recursive: true });
+  await mkdir(lonelyRootChild, { recursive: true });
+  await mkdir(clutterDir, { recursive: true });
+
+  const deepFile = path.join(emptiedLeaf, 'deep.jpg');
+  const midFile = path.join(emptiedMid, 'mid.jpg');
+  const lonelyFile = path.join(lonelyRootChild, 'lonely.jpg');
+  const keeper = path.join(siblingWithFile, 'keep.jpg');
+  const clutterPhoto = path.join(clutterDir, 'photo.jpg');
+  await writeFile(deepFile, 'deep-bytes');
+  await writeFile(midFile, 'mid-bytes');
+  await writeFile(lonelyFile, 'lonely-bytes');
+  await writeFile(keeper, 'keeper-bytes');
+  await writeFile(clutterPhoto, 'clutter-photo');
+  await writeFile(path.join(clutterDir, 'Thumbs.db'), 'thumbs');
+  await writeFile(path.join(clutterDir, 'desktop.ini'), 'desktop');
+
+  const db = new CompanionDatabase(path.join(tempRoot, 'companion.sqlite'));
+  const auditLogger = new AuditLogger({ db, logFilePath: path.join(tempRoot, 'audit.jsonl') });
+  const config = { sourceFolders: [sourceDir], quarantineDir, softDeleteMode: 'quarantine' };
+
+  try {
+    const result = await softDeleteFiles({ db, paths: [deepFile, midFile, lonelyFile, clutterPhoto], config, auditLogger });
+    assert.equal(result.deleted.length, 4);
+    assert.equal(await exists(emptiedLeaf), false);
+    assert.equal(await exists(emptiedMid), false);
+    assert.equal(await exists(lonelyRootChild), false);
+    assert.equal(await exists(path.join(sourceDir, 'Trip')), true);
+    assert.equal(await exists(siblingWithFile), true);
+    assert.equal(await exists(clutterDir), true);
+    assert.equal(await exists(sourceDir), true);
+    assert.deepEqual([...result.removedFolders].sort(), [emptiedLeaf, emptiedMid, lonelyRootChild].sort());
+
+    const pruneAudit = db.listAuditLogs({ action: 'prune_empty_folder' });
+    assert.equal(pruneAudit.totalCount, 3);
+    assert.deepEqual(
+      pruneAudit.entries.map((item) => item.sourcePath).sort(),
+      [emptiedLeaf, emptiedMid, lonelyRootChild].sort(),
+    );
+
+    const deepEntry = result.deleted.find((e) => e.originalPath === deepFile);
+    await restoreSoftDeleteEntry({ db, id: deepEntry.id, auditLogger });
+    assert.equal(await exists(deepFile), true);
+    assert.equal(await readFile(deepFile, 'utf8'), 'deep-bytes');
+
+    assert.deepEqual(await pruneEmptyFolders([siblingWithFile], [sourceDir]), []);
+    assert.deepEqual(await pruneEmptyFolders([sourceDir], [sourceDir]), []);
+    assert.deepEqual(await pruneEmptyFolders([quarantineDir], [sourceDir]), []);
+    assert.deepEqual(await pruneEmptyFolders(['', null, path.join(sourceDir, 'nonexistent')], [sourceDir]), []);
+    assert.equal(await exists(sourceDir), true);
+
+    const sharedParent = path.join(sourceDir, 'SharedEmpty');
+    const branchA = path.join(sharedParent, 'A');
+    const branchB = path.join(sharedParent, 'B');
+    await mkdir(branchA, { recursive: true });
+    await mkdir(branchB, { recursive: true });
+    const siblingRemoved = await pruneEmptyFolders([branchA, branchB], [sourceDir]);
+    assert.equal(await exists(branchA), false);
+    assert.equal(await exists(branchB), false);
+    assert.equal(await exists(sharedParent), false);
+    assert.deepEqual([...siblingRemoved].sort(), [branchA, branchB, sharedParent].sort());
+
+    const excludedRoot = path.join(sourceDir, '.immich-companion-quarantine');
+    const excludedInsideSource = path.join(excludedRoot, 'empty-sub');
+    await mkdir(excludedInsideSource, { recursive: true });
+    assert.deepEqual(
+      await pruneEmptyFolders([excludedInsideSource], [sourceDir], {
+        excludedRoots: [excludedRoot],
+        realExcludedRoots: [],
+      }),
+      [],
+    );
+    assert.equal(await exists(excludedInsideSource), true);
+
+    const linkedQuarantine = path.join(sourceDir, 'linked-q');
+    await symlink(excludedRoot, linkedQuarantine);
+    assert.deepEqual(
+      await pruneEmptyFolders([path.join(linkedQuarantine, 'empty-sub')], [sourceDir], {
+        excludedRoots: [excludedRoot],
+      }),
+      [],
+    );
+    assert.equal(await exists(excludedInsideSource), true);
+
+    const outsideDir = path.join(tempRoot, 'outside-empty');
+    const outsideNested = path.join(outsideDir, 'nested-empty');
+    await mkdir(outsideNested, { recursive: true });
+    const symlinkDir = path.join(sourceDir, 'linked-outside');
+    await symlink(outsideDir, symlinkDir);
+    assert.deepEqual(await pruneEmptyFolders([symlinkDir, path.join(symlinkDir, 'nested-empty')], [sourceDir]), []);
+    assert.equal(await exists(symlinkDir), true);
+    assert.equal(await exists(outsideNested), true);
+
+    const linkedRootAlias = path.join(tempRoot, 'linked-source-root');
+    await symlink(sourceDir, linkedRootAlias);
+    const subInsideSource = path.join(sourceDir, 'AliasSub');
+    await mkdir(subInsideSource, { recursive: true });
+    assert.deepEqual(await pruneEmptyFolders([subInsideSource], [sourceDir, subInsideSource]), []);
+    assert.equal(await exists(subInsideSource), true);
+    const aliasToRoot = path.join(sourceDir, 'self-alias');
+    await symlink(sourceDir, aliasToRoot);
+    assert.deepEqual(await pruneEmptyFolders([aliasToRoot], [linkedRootAlias]), []);
+    assert.equal(await exists(sourceDir), true);
+
+    const cancelDir1 = path.join(sourceDir, 'Cancel1');
+    const cancelDir2 = path.join(sourceDir, 'Cancel2');
+    const driftDir = path.join(sourceDir, 'DriftDir');
+    await mkdir(cancelDir1, { recursive: true });
+    await mkdir(cancelDir2, { recursive: true });
+    await mkdir(driftDir, { recursive: true });
+    const c1 = path.join(cancelDir1, 'c1.jpg');
+    const c2 = path.join(cancelDir2, 'c2.jpg');
+    const df = path.join(driftDir, 'd.jpg');
+    await writeFile(c1, 'c1');
+    await writeFile(c2, 'c2');
+    await writeFile(df, 'drift-live');
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preRes = await softDeleteFiles({ db, paths: [c1], config, signal: preAborted.signal });
+    assert.deepEqual(preRes.removedFolders, []);
+    assert.equal(await exists(cancelDir1), true);
+
+    const midAbort = new AbortController();
+    const midRes = await softDeleteFiles({
+      db,
+      paths: [c1, c2],
+      config,
+      signal: midAbort.signal,
+      onProgress: (p) => {
+        if (p.processedFiles >= 1) {
+          midAbort.abort();
+        }
+      },
+    });
+    assert.equal(midRes.cancelled, true);
+    assert.deepEqual(midRes.removedFolders, [cancelDir1]);
+    assert.equal(await exists(cancelDir1), false);
+    assert.equal(await exists(cancelDir2), true);
+
+    const driftRes = await softDeleteFiles({
+      db,
+      paths: [df],
+      config,
+      expectedSha256ByPath: new Map([[df, '0'.repeat(64)]]),
+    });
+    assert.equal(driftRes.deleted.length, 0);
+    assert.deepEqual(driftRes.removedFolders, []);
+    assert.equal(await exists(driftDir), true);
+  } finally {
+    db.close();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});

@@ -2,7 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
-export const AUDIT_ACTIONS = new Set(['soft_delete', 'restore', 'purge', 'backup_copy', 'backup_mirror_delete']);
+export const AUDIT_ACTIONS = new Set([
+  'soft_delete',
+  'restore',
+  'purge',
+  'backup_copy',
+  'backup_mirror_delete',
+  'prune_empty_folder',
+]);
 export const AUDIT_STATUSES = new Set(['success', 'error', 'skipped']);
 
 export class AuditLogger {

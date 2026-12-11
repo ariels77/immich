@@ -1076,6 +1076,10 @@ test(
         "!document.querySelector('#folders-list').textContent.includes('FullMirror') && !document.querySelector('#folders-list').textContent.includes('PartialDump')",
         10_000,
       );
+      const batchToast = await page.getText('#toast-container');
+      assert.ok(batchToast.includes('and removed 1 empty folder(s)'));
+      assert.equal(await fileExists(fullMirrorDir), false);
+      assert.equal(await fileExists(partialDumpDir), true);
       assert.equal(await fileExists(mirror1), false);
       assert.equal(await fileExists(mirror2), false);
       assert.equal(await fileExists(mirror3), false);
@@ -1629,6 +1633,8 @@ test(
         await rename(backupUnplugged, backupRoot);
       }
 
+      await mkdir(path.join(pcRoot, 'Dup1'), { recursive: true });
+      await mkdir(path.join(backupRoot, 'Dup1'), { recursive: true });
       const bulkPcPaths = [];
       for (let i = 0; i < 105; i += 1) {
         const payload = Buffer.concat([VALID_PNG_1X1, Buffer.from(`page-item-${i}`)]);

@@ -666,6 +666,7 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
           mode: result.mode,
           scope: 'source',
           deletedCount: result.deleted.length,
+          removedFolderCount: (result.removedFolders || []).length,
           errorCount: result.errors.length,
           errors: result.errors.slice(0, 20),
           cancelled: Boolean(result.cancelled),
@@ -753,6 +754,7 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
           mode: 'quarantine',
           scope: 'backup',
           deletedCount: result.deleted.length,
+          removedFolderCount: (result.removedFolders || []).length,
           errorCount: result.errors.length,
           errors: result.errors.slice(0, 20),
           cancelled: Boolean(result.cancelled),
@@ -1352,7 +1354,11 @@ export function createCompanionApp({ dataDir = getDefaultDataDir(), fetchImpl = 
             ? await triggerImmichRescanIfEnabled(config)
             : { immichScanTriggered: false, immichScanError: null };
 
-        sendJson(res, 200, { ...result, ...immichScan });
+        sendJson(res, 200, {
+          ...result,
+          removedFolderCount: (result.removedFolders || []).length,
+          ...immichScan,
+        });
         return;
       }
 
